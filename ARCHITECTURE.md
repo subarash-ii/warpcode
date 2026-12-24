@@ -179,7 +179,7 @@ Two strategies, combined into a single `Watcher` (§6.3):
 - **DB poll** (fallback, reliable): opens `opencode.db` read-only with `_query_only=true&_busy_timeout=5000`. Runs a prepared query every `watcher.db_poll_interval` (default 30s). Emits `quota.Signal{Reason: ReasonDBMatch}`.
     
 
-Both strategies are idempotent and deduplicated by signal fingerprint (`sha1(reason|timestamp_bucket)`) within `watcher.dedup_window` (default 60s).
+Both strategies are idempotent and deduplicated by a source-specific fingerprint within `watcher.dedup_window` (default 60s). For log matches the fingerprint is `sha1(reason|matched_line)` checked over a sliding window: distinct matching lines each emit one signal, while repeated identical lines inside the window emit once.
 
 **Default quota patterns** (configurable):
 
