@@ -75,7 +75,9 @@ func TestRunStartsProxyAndStopsOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	root := newRootCmd("test")
+	root := newRootCmdWithManager("test", func(*config.Config) (tunnelManager, error) {
+		return newFakeWarpManager(), nil
+	})
 	root.SetOut(io.Discard)
 	root.SetErr(io.Discard)
 	root.SetArgs([]string{"run", "--config", cfgPath, "--log-level", "error"})
@@ -114,7 +116,9 @@ func TestRunDaemonReturnsListenError(t *testing.T) {
 	cfg.Proxy.DrainTimeout = time.Second
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	err = runDaemon(context.Background(), &cfg, proxy.Options{}, logger)
+	err = runDaemon(context.Background(), &cfg, proxy.Options{}, logger, func(*config.Config) (tunnelManager, error) {
+		return newFakeWarpManager(), nil
+	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "listen")
 }

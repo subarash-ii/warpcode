@@ -11,7 +11,7 @@ Guidance for AI agents working in this repository.
 - `ARCHITECTURE.md` — component boundaries, interface contracts (§6), configuration (§8), failure handling (§9). **Must not deviate from §6 without updating the document in the same commit.**
 - `PLAN.md` — milestones M0–M6 and tasks in strict order. Do not mark a task done without an automated test or documented manual check satisfying its acceptance criteria.
 
-Current status: M0 (T0.1–T0.3), M1 (T1.1 `internal/proxy`, T1.2 `warpcode run`, T1.3 `warpcode doctor`), and T2.1 `internal/warp` (`warp.Manager` + `warp-pool` implementation) are done. Next task: T2.2 inject `warp.Manager` into the proxy.
+Current status: M0 (T0.1–T0.3), M1 (T1.1 `internal/proxy`, T1.2 `warpcode run`, T1.3 `warpcode doctor`), T2.1 `internal/warp` (`warp.Manager` + `warp-pool` implementation), and T2.2 `warp.Manager` injected into the proxy are done. Next task: T2.3 `hop` command (signal-based, no daemon yet).
 
 ## Layout
 

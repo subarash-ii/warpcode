@@ -26,13 +26,17 @@ func main() {
 }
 
 func newRootCmd(ver string) *cobra.Command {
+	return newRootCmdWithManager(ver, newWarpManager)
+}
+
+func newRootCmdWithManager(ver string, newManager managerFactory) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "warpcode",
 		Short:         "Local forward proxy that rotates Cloudflare WARP egress IPs",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.AddCommand(newRunCmd())
+	root.AddCommand(newRunCmd(newManager))
 	root.AddCommand(newDoctorCmd())
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
