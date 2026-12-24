@@ -17,11 +17,11 @@ The metaphor: OpenCode is a courier who is refused entry ("quota exhausted"). `w
 
 - **G1** — Intercept OpenCode's HTTP/HTTPS traffic via a standard forward proxy (`HTTP_PROXY` / `HTTPS_PROXY`).
     
-- **G2** — Route all outbound connections through Cloudflare WARP, presenting a Cloudflare egress IP.
+- **G2** — Route all outbound connections through Cloudflare WARP, preferring IPv6 so OpenCode sees a Cloudflare IPv6 `/64` egress identity (IPv4 fallback).
     
 - **G3** — Detect quota exhaustion from OpenCode's own artifacts (log file and/or SQLite DB) with zero modification to OpenCode.
     
-- **G4** — Automatically rotate the WARP tunnel to obtain a new egress IP when quota exhaustion is detected.
+- **G4** — Automatically rotate the WARP tunnel to obtain a new quota-relevant egress identity when quota exhaustion is detected, retrying if the identity is unchanged.
     
 - **G5** — Enforce rotation safety rails: cooldown, hourly cap, exponential backoff on failure.
     
@@ -52,11 +52,11 @@ The metaphor: OpenCode is a courier who is refused entry ("quota exhausted"). `w
 |Term|Meaning in this project|
 |---|---|
 |**quota signal**|An event emitted when OpenCode's log or DB contains a known quota-exhaustion pattern.|
-|**rotation**|The act of draining the current WARP tunnel and obtaining a new one, which yields a new egress IP.|
-|**egress IP**|The public IPv4/IPv6 address that OpenCode's backend sees as the source of a request.|
+|**rotation**|The act of draining the current WARP tunnel and obtaining a new one whose quota-relevant egress identity differs.|
+|**egress identity**|The quota-relevant source address OpenCode's backend sees: the IPv6 `/64` prefix when available, otherwise the full IPv4 address.|
 |**watcher**|The component that reads OpenCode's log/DB and emits quota signals.|
 |**rotator**|The single-owner state machine that performs rotations and enforces safety rails.|
-|**tunnel**|A single WARP session (one account, one egress IP) managed by the pool.|
+|**tunnel**|A single WARP session (one account, one egress identity) managed by the pool.|
 |**pool**|The `warp-pool` instance holding one or more tunnels; for v1, size = 1.|
 
 ## 4. System Context
@@ -144,7 +144,7 @@ Validation: fail fast, report **all** invalid fields in one error (not just the 
     
 - Implements `http.Handler` with `http.Hijacker` for `CONNECT`.
     
-- Transport uses `warp.Manager.DialContext` — every outbound TCP connection originates from the WARP pool.
+- Transport uses `warp.Manager.DialContext` — every outbound TCP connection originates from the WARP pool. The pool prefers IPv6 for dual-stack destinations so OpenCode sees the tunnel's quota-relevant IPv6 `/64`; IPv4 is used only as a fallback.
     
 - **Plain HTTP**: response status is observed. A `429` from OpenCode's API is emitted as a `quota.Signal{Reason: ReasonHTTP429}` on the rotator's event channel. Best-effort.
     
@@ -159,7 +159,11 @@ Validation: fail fast, report **all** invalid fields in one error (not just the 
     
 - Primary responsibilities: expose `DialContext`, maintain `Active`/`Healthy` state, provide `Drain(id)`.
     
-- On `Drain`, the underlying pool re-registers the WARP account and re-establishes the tunnel; the connection set is refreshed.
+- On `Drain`, the underlying pool re-registers the WARP account and re-establishes the tunnel; the connection set is refreshed. Fixed WARP ingress endpoints (`162.159.198.1:500`, `162.159.198.2:500`) alternate on each replay so IPv4 and IPv6 assignments are not pinned to one endpoint.
+    
+- **IPv6-first egress**: for hostname targets, `DialContext` resolves AAAA through the current tunnel (TCP DNS to `1.1.1.1:53` dialed via the pool) and dials the resolved IPv6 literal through the pool. If no AAAA exists or all IPv6 dials fail, it falls back to the original target. Literal IP targets bypass resolution. This mirrors openhop's behavior where OpenCode's quota is counted against the WARP IPv6 `/64`.
+    
+- **Quota-relevant egress identity**: an IPv6 address normalized to its `/64` prefix when available, otherwise the full IPv4 address. `Current().IP` and rotation logs expose this normalized identity, not the shared NAT IPv4.
     
 - Alternative implementation (interface-compatible): `github.com/shahradelahi/cloudflare-warp` + custom lifecycle. Selected at build time via `impl_pool.go` vs `impl_cf.go`.
     
@@ -216,7 +220,9 @@ text
     
 - **Backoff on drain failure**: `2s → 8s → 32s`, max 3 attempts, then `Failed`.
     
-- **Verification** (enabled by default): after rotation, GET `verify_url` through the pool, parse `ip=`, compare to pre-rotation IP. Log `ROTATION_VERIFIED` or `ROTATION_IP_UNCHANGED` (warning). `Result.Verified` reflects this.
+- **Verification** (enabled by default): after each `Drain`, GET `verify_url` through `warp.Manager.DialContext` (the same path as proxy traffic), parse `ip=` and `warp=`. A missing `ip=` or an explicit `warp=off` is a failed verification. Normalize IPv6 to its `/64` prefix and compare with the pre-rotation identity (`netip.Prefix` masked; IPv4 compares the full address). Log `ROTATION_VERIFIED` or `ROTATION_IP_UNCHANGED` (warning). `Result.Verified` is true only when both identities are non-empty and differ.
+    
+- **Retry on unchanged identity**: if verification returns the same or an invalid identity, `Trigger` retries the whole `Drain` + verify cycle using the same `rotator.backoff` schedule and 3-attempt budget as drain failures. After three unsuccessful verified attempts, log `ROTATION_IP_UNCHANGED` and return `Result{Verified: false}` with the last observed identity; the controller stays `Active` (a later watcher signal/trigger may rotate again). Drain errors still follow the 3-attempt backoff → `Failed` path.
     
 - **Failed state**: all subsequent `Trigger` calls return `ErrFailed` until the daemon restarts.
     
@@ -269,7 +275,7 @@ go
 package warp
 type TunnelInfo struct {
     ID      string
-    IP      string    // last observed egress IP; empty until verified
+    IP      string    // normalized quota-relevant egress identity: IPv6 /64 preferred, else IPv4; empty until observed
     Since   time.Time
     Healthy bool
 }
@@ -306,9 +312,9 @@ package rotator
 type Result struct {
     OldTunnelID string
     NewTunnelID string
-    OldIP       string
-    NewIP       string
-    Verified    bool          // true iff OldIP != NewIP and both non-empty
+    OldIP       string // normalized quota-relevant egress identity before rotation
+    NewIP       string // normalized quota-relevant egress identity after rotation
+    Verified    bool   // true iff OldIP and NewIP are non-empty and normalized OldIP != NewIP
     Duration    time.Duration
 }
 type Stats struct {
@@ -365,7 +371,7 @@ drain_timeout = "30s"
 impl          = "warp-pool"           # or "cloudflare-warp"
 pool_size     = 1                     # active tunnels; 1 is enough for v1
 verify_egress = true
-verify_url    = "https://cloudflare.com/cdn-cgi/trace"
+verify_url    = "https://[2606:4700:4700::1111]/cdn-cgi/trace"
 [opencode]
 log_path         = ""                 # auto-detect if empty
 db_path          = ""                 # auto-detect if empty
@@ -407,13 +413,14 @@ Look for `log/opencode.log` and `opencode.db` within each candidate.
 |Rotation refused by cooldown|Rotator state|Return `ErrRateLimited`; CLI exit 3; daemon logs `RATE_LIMITED`|
 |Rotation refused by hourly cap|Rotator state|Return `ErrHourlyCap`; daemon logs `RATE_LIMITED_HOURLY`|
 |Rotation drain timeout|`ctx` done on `Drain`|Backoff; log `ROTATION_FAILED`; after 3 attempts enter `Failed`|
-|Egress IP unchanged after rotation|Verification step|Log `ROTATION_IP_UNCHANGED` warning; still return `Result{Verified: false}`|
+|Quota-relevant egress identity unchanged after rotation|Verification step|Retry `Drain` + verify within the 3-attempt backoff budget; after exhaustion log `ROTATION_IP_UNCHANGED` warning and return `Result{Verified: false}`|
+|Verification trace reports `warp=off` or missing `ip=`|Verification step|Treat as failed verification and retry `Drain`; never fall back to direct egress|
 |Control socket exists (stale)|`net.Listen` returns `EADDRINUSE`|Unlink stale socket after `stat` check; retry once|
 |Both log and DB sources unavailable|Watcher startup|Fail fast with a clear error; do not start the proxy|
 
 ## 10. Observability
 
-- Structured logging via `log/slog`. Every rotation emits **one** `INFO` line with fields: `event=rotation`, `reason`, `old_ip`, `new_ip`, `duration_ms`, `verified`.
+- Structured logging via `log/slog`. Every rotation emits **one** `INFO` line with fields: `event=rotation`, `reason`, `old_ip`, `new_ip`, `duration_ms`, `verified`. `old_ip`/`new_ip` use the normalized quota-relevant egress identity (IPv6 `/64` preferred, else IPv4).
     
 - Every refused rotation emits a `WARN` line with `event=rotation_refused` and `cause`.
     

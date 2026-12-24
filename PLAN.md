@@ -91,7 +91,7 @@
     
 - **Depends:** T1.1
     
-- **Deliverables:** implementation of `warp.Manager` (§6.2) over `mzzsfy/warp-pool`. `DialContext` delegates to the pool. `Drain` translates to `pool.SetStatus(id, StatusDraining)` and blocks on the pool's fresh-tunnel notification.
+- **Deliverables:** implementation of `warp.Manager` (§6.2) over `mzzsfy/warp-pool`. `DialContext` delegates to the pool. `Drain` translates to `pool.SetStatus(id, StatusDraining)` and blocks on the pool's fresh-tunnel notification. Fixed WARP ingress endpoints `162.159.198.1:500` and `162.159.198.2:500` alternate on each replay.
     
 - **Acceptance:**
     
@@ -117,7 +117,7 @@
     
 - **Deliverables:** for M2, `warpcode hop` sends `SIGHUP` to the running process; daemon handles it and calls `Manager.Drain`.
     
-- **Acceptance:** after `hop`, `curl ... /cdn-cgi/trace` returns a **different** `ip=` within 30 s.
+- **Acceptance:** after `hop`, `Drain` completes and the active tunnel ID changes within 30 s. Verified change of the quota-relevant egress identity (IPv6 `/64`) and retry-on-same are covered by T4.2–T4.3.
     
 
 ## Milestone M3 — Watcher (quota detection)
@@ -165,7 +165,7 @@
 
 ## Milestone M4 — Auto-rotation orchestrator
 
-**Goal:** quota signal → IP changes → proxy traffic continues on new tunnel.
+**Goal:** quota signal → quota-relevant egress identity (IPv6 `/64` preferred) changes → proxy traffic continues on new tunnel. Parity target: openhop only reports success when the new address differs from the old one.
 
 ### T4.1 Rotator state machine
 
@@ -186,22 +186,63 @@
     - Third consecutive drain failure: controller enters `Failed`, subsequent triggers return `ErrFailed`, `Stats.State == "failed"`.
         
 
-### T4.2 Wire watcher → rotator
+### T4.2 IPv6-first egress identity
 
-- **Files:** `cmd/warpcode/run.go` (modify)
+- **Files:** `internal/warp/pool.go`, `internal/warp/dial.go` (new), `internal/warp/pool_test.go`, `internal/warp/dial_test.go` (new)
     
-- **Deliverables:** rotator goroutine reads from watcher channel; on each signal calls `Trigger(ctx, signal.Reason)`.
+- **Deliverables:**
     
-- **Acceptance:** integration test: append `FreeUsageLimitError` to fixture log, observe egress IP change within 30 s.
+    - `Pool.DialContext` resolves AAAA for hostname targets through the active tunnel using TCP DNS to `1.1.1.1:53` dialed via the pool, then dials the resolved IPv6 literal(s) through the pool. It falls back to the original `host:port` when no AAAA exists, resolution fails, or all IPv6 dials fail. Literal IPv4/IPv6 targets bypass resolution.
+        
+    - `egressIP` / `Current().IP` prefer IPv6 and normalize it to a masked `/64` prefix (`2a09:bac1:7500:28::/64`); IPv4 is used only when no IPv6 egress is available.
+        
+    - `warp.verify_url` default becomes `https://[2606:4700:4700::1111]/cdn-cgi/trace` so verification always measures IPv6 egress; update `internal/config` defaults and tests.
+        
+- **Acceptance:**
     
+    - With a fake backend and injectable resolver: dual-stack hostname dials `[<v6>]:port`; AAAA-less or resolver error dials original `host:port`; failed IPv6 dial falls back to original; literal targets unchanged.
+        
+    - `Current().IP` returns the masked `/64` prefix when egress has IPv6, and full IPv4 when it does not.
+        
+    - Live check in WSL: `curl -x http://127.0.0.1:41987 https://cloudflare.com/cdn-cgi/trace` returns an IPv6 `ip=` and `warp=on`.
+        
 
-### T4.3 Egress verification
+### T4.3 Verified rotation with retry
 
-- **Files:** `internal/rotator/verify.go`
+- **Files:** `internal/rotator/verify.go` (new), `internal/rotator/verify_test.go` (new), `internal/rotator/rotator.go` (modify), `internal/rotator/rotator_test.go` (modify)
     
-- **Deliverables:** post-rotation GET to `verify_url` through the pool; parse `ip=`; compare with pre-rotation value; populate `Result.Verified`.
+- **Depends:** T4.1, T4.2
     
-- **Acceptance:** with a mocked tunnel returning different IPs pre/post, `Verified == true`. With same IP, `Verified == false` and a `WARN` log `ROTATION_IP_UNCHANGED` is emitted.
+- **Deliverables:**
+    
+    - After each `Drain`, GET `verify_url` through `warp.Manager.DialContext` (same path as proxy traffic); parse `ip=` and `warp=`; reject missing `ip=` and explicit `warp=off`; normalize IPv6 to masked `/64`, IPv4 unchanged; populate `Result.OldIP`/`NewIP` with normalized identities and `Result.Verified` iff both non-empty and different.
+        
+    - If verification returns same/empty/invalid identity, retry the full `Drain` + verify cycle within the existing 3-attempt `rotator.backoff` budget. After three unsuccessful verified attempts, emit `WARN` `ROTATION_IP_UNCHANGED` and return `Result{Verified: false}` with last observed identity while state remains `Active`. Drain errors retain the existing retry → `Failed` path.
+        
+- **Acceptance:**
+    
+    - Mocked tunnel with different IPv6 `/64` pre/post (e.g. `2a09:bac5:592c:52d::84:85` → `2a09:bac1:7500:28::84:a1`) → `Verified == true`, `OldIP == "2a09:bac5:592c:52d::/64"`, `NewIP == "2a09:bac1:7500:28::/64"`.
+        
+    - Same `/64` for first two attempts, different on third → rotation completes with `Verified == true` and 3 `Drain` calls.
+        
+    - Same `/64` on all three attempts → `Verified == false`, `WARN` `ROTATION_IP_UNCHANGED`, 3 `Drain` calls, final state `Active`.
+        
+    - Trace with `warp=off` or missing `ip=` is treated as failed verification and retried; no direct egress fallback.
+        
+    - IPv4-only egress still compares full IPv4 addresses correctly.
+        
+    - Live check in WSL: `curl -x http://127.0.0.1:41987 https://[2606:4700:4700::1111]/cdn-cgi/trace` shows IPv6 `ip=`; after `warpcode hop` it shows a different `/64` within 30 s.
+        
+
+### T4.4 Wire watcher → rotator
+
+- **Files:** `cmd/warpcode/run.go` (modify), `cmd/warpcode/hop.go` (modify)
+    
+- **Depends:** T4.1, T4.3
+    
+- **Deliverables:** rotator goroutine reads from watcher channel; on each signal calls `Trigger(ctx, signal.Reason)`. Existing SIGHUP/manual `hop` path calls `Controller.Trigger` instead of calling `Manager.Drain` directly, so manual rotations also get verification/retry and the single-owner invariant holds.
+    
+- **Acceptance:** integration test: append `FreeUsageLimitError` to fixture log, observe the quota-relevant egress identity (IPv6 `/64` preferred, else IPv4) change within 30 s. A manual `hop` while the watcher is idle performs the same verified Drain + retry path.
     
 
 ## Milestone M5 — Control socket & CLI polish
@@ -241,7 +282,7 @@
 
 - **Files:** `internal/rotator/integration_test.go`
     
-- **Deliverables:** end-to-end tests with a fake `warp.Manager` covering: drain timeout, IP unchanged, DB locked, log rotated (file renamed while tailing), control socket stale, both sources missing at startup.
+- **Deliverables:** end-to-end tests with a fake `warp.Manager` covering: drain timeout, quota-relevant egress identity unchanged on all retries, `warp=off` trace leak, DB locked, log rotated (file renamed while tailing), control socket stale, both sources missing at startup.
     
 - **Acceptance:** all cases assert observable outcomes (logs + stats + final state). No test leaves a goroutine running after `t.Cleanup`.
     
@@ -258,9 +299,11 @@
         
     - Troubleshooting table copied from ARCHITECTURE.md §9.
         
+    - Explain quota-relevant egress identity: IPv6 `/64` preferred over shared WARP IPv4, how to check it (`https://[2606:4700:4700::1111]/cdn-cgi/trace`), and what `ROTATION_IP_UNCHANGED` means.
+        
     - Security note: loopback-only binding, no MITM, read-only access to OpenCode artifacts.
         
-- **Acceptance:** a fresh reader can run `warpcode run` and see an IP change within 10 minutes using only the README.
+- **Acceptance:** a fresh reader can run `warpcode run` and see a quota-relevant egress identity change (IPv6 `/64` preferred) within 10 minutes using only the README.
     
 
 ### T6.3 Release automation
