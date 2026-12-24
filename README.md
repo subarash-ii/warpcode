@@ -2,7 +2,7 @@
 
 A local CLI daemon that acts as an HTTP forward proxy for [OpenCode](https://opencode.ai/), routing its outbound traffic through Cloudflare WARP and rotating the egress IP when the free-tier quota is exhausted.
 
-> Project status: early scaffolding (milestone M0). No functionality yet.
+> Project status: early development (M0–M1 complete, M2 in progress).
 
 ## Documentation
 
@@ -11,7 +11,7 @@ A local CLI daemon that acts as an HTTP forward proxy for [OpenCode](https://ope
 
 ## Development
 
-Requires Go 1.22+.
+Requires Go 1.26+ (required by `warp-pool`).
 
 ```sh
 make build   # build bin/warpcode

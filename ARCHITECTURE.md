@@ -1,6 +1,6 @@
 # ARCHITECTURE.md
 
-> Status: Draft v1 · Target: Go 1.22+ · Owner: Subarashii  
+> Status: Draft v1 · Target: Go 1.26+ (warp-pool requirement) · Owner: Subarashii  
 > This document is the source of truth for component boundaries, interfaces, and runtime behavior. Implementation must not deviate from §6 (Interface Contracts) without updating this file in the same commit.
 
 ---

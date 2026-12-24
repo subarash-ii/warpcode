@@ -11,7 +11,7 @@ Guidance for AI agents working in this repository.
 - `ARCHITECTURE.md` — component boundaries, interface contracts (§6), configuration (§8), failure handling (§9). **Must not deviate from §6 without updating the document in the same commit.**
 - `PLAN.md` — milestones M0–M6 and tasks in strict order. Do not mark a task done without an automated test or documented manual check satisfying its acceptance criteria.
 
-Current status: M0 (T0.1–T0.3), T1.1 `internal/proxy`, T1.2 `warpcode run`, and T1.3 `warpcode doctor` are done. Next task: T2.1 `warp.Manager` interface + `warp-pool` implementation.
+Current status: M0 (T0.1–T0.3), M1 (T1.1 `internal/proxy`, T1.2 `warpcode run`, T1.3 `warpcode doctor`), and T2.1 `internal/warp` (`warp.Manager` + `warp-pool` implementation) are done. Next task: T2.2 inject `warp.Manager` into the proxy.
 
 ## Layout
 
@@ -54,7 +54,7 @@ On Windows without gcc, `-race` and `make test` fail; plain `go test ./...` work
 
 ## Conventions
 
-- Go 1.22+; standard library `log/slog` for logging; `modernc.org/sqlite` (no cgo); `stretchr/testify` for tests; `cobra` for CLI; `BurntSushi/toml` for config.
+- Go 1.26+ (required by `warp-pool`); standard library `log/slog` for logging; `modernc.org/sqlite` (no cgo); `stretchr/testify` for tests; `cobra` for CLI; `BurntSushi/toml` for config.
 - Respect pinned dependencies in `ARCHITECTURE.md §11`; new dependencies should be justified.
 - Exported symbols have godoc comments. Config validation reports all invalid fields at once and rejects unknown TOML keys.
 - Config precedence: `Flags.Overrides` (dotted keys) → `WARPCODE_*` env → `~/.config/warpcode/config.toml` (or `Flags.ConfigPath`/`WARPCODE_CONFIG`) → `Defaults()`. Env/flag list values are comma-separated.
