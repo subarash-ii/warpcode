@@ -176,7 +176,7 @@ Two strategies, combined into a single `Watcher` (§6.3):
 
 - **Log tail** (default, fast): `github.com/nxadm/tail` on `opencode.log`. Matches a configured set of regexes against new lines. Emits `quota.Signal{Reason: ReasonLogMatch}`.
     
-- **DB poll** (fallback, reliable): opens `opencode.db` read-only with `_query_only=true&_busy_timeout=5000`. Runs a prepared query every `watcher.db_poll_interval` (default 30s). Emits `quota.Signal{Reason: ReasonDBMatch}`.
+- **DB poll** (fallback, reliable): opens `opencode.db` read-only with `_query_only=true&_busy_timeout=5000`. Runs a prepared query every `watcher.db_poll_interval` (default 30s). Queries OpenCode v2 `session_message` and v1 `message` rows whose `data` contains `provider.free-limit` or a JSON error with `status = 'error'` and `code = 'quota'`. Emits `quota.Signal{Reason: ReasonDBMatch}` once per distinct matching row while it remains present; a row that disappears for longer than `watcher.dedup_window` may emit again if it reappears. `SQLITE_BUSY` skips the poll cycle with a debug log.
     
 
 Both strategies are idempotent and deduplicated by a source-specific fingerprint within `watcher.dedup_window` (default 60s). For log matches the fingerprint is `sha1(reason|matched_line)` checked over a sliding window: distinct matching lines each emit one signal, while repeated identical lines inside the window emit once.
@@ -435,8 +435,8 @@ Look for `log/opencode.log` and `opencode.db` within each candidate.
 |---|---|---|
 |`github.com/spf13/cobra`|≥1.8|CLI|
 |`github.com/mzzsfy/warp-pool`|latest|WARP tunnels + drain|
-|`github.com/nxadm/tail`|≥1.4|Log tailing|
-|`modernc.org/sqlite`|≥1.29|Pure-Go SQLite (no cgo)|
+|`github.com/nxadm/tail`|≥1.4|Log tailing (currently v1.4.11)|
+|`modernc.org/sqlite`|≥1.29|Pure-Go SQLite (no cgo; currently v1.64.0)|
 |`github.com/BurntSushi/toml`|≥1.3|Config|
 |`github.com/stretchr/testify`|≥1.9|Tests (dev only)|
 
