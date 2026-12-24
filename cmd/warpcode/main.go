@@ -33,6 +33,7 @@ func newRootCmd(ver string) *cobra.Command {
 		SilenceErrors: true,
 	}
 	root.AddCommand(newRunCmd())
+	root.AddCommand(newDoctorCmd())
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Print the warpcode version",

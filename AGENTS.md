@@ -11,7 +11,7 @@ Guidance for AI agents working in this repository.
 - `ARCHITECTURE.md` — component boundaries, interface contracts (§6), configuration (§8), failure handling (§9). **Must not deviate from §6 without updating the document in the same commit.**
 - `PLAN.md` — milestones M0–M6 and tasks in strict order. Do not mark a task done without an automated test or documented manual check satisfying its acceptance criteria.
 
-Current status: M0 (T0.1–T0.3), T1.1 `internal/proxy`, and T1.2 `warpcode run` are done. Next task: T1.3 `warpcode doctor`.
+Current status: M0 (T0.1–T0.3), T1.1 `internal/proxy`, T1.2 `warpcode run`, and T1.3 `warpcode doctor` are done. Next task: T2.1 `warp.Manager` interface + `warp-pool` implementation.
 
 ## Layout
 
