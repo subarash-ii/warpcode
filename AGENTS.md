@@ -11,7 +11,7 @@ Guidance for AI agents working in this repository.
 - `ARCHITECTURE.md` — component boundaries, interface contracts (§6), configuration (§8), failure handling (§9). **Must not deviate from §6 without updating the document in the same commit.**
 - `PLAN.md` — milestones M0–M6 and tasks in strict order. Do not mark a task done without an automated test or documented manual check satisfying its acceptance criteria.
 
-Current status: M0 scaffolding (T0.1) is in place; packages contain only `doc.go`. Next task: T0.2 `internal/config`.
+Current status: T0.1 scaffolding and T0.2 `internal/config` are done. Next task: T0.3 `internal/logging`.
 
 ## Layout
 
@@ -57,6 +57,7 @@ On Windows without gcc, `-race` and `make test` fail; plain `go test ./...` work
 - Go 1.22+; standard library `log/slog` for logging; `modernc.org/sqlite` (no cgo); `stretchr/testify` for tests; `cobra` for CLI; `BurntSushi/toml` for config.
 - Respect pinned dependencies in `ARCHITECTURE.md §11`; new dependencies should be justified.
 - Exported symbols have godoc comments. Config validation reports all invalid fields at once and rejects unknown TOML keys.
+- Config precedence: `Flags.Overrides` (dotted keys) → `WARPCODE_*` env → `~/.config/warpcode/config.toml` (or `Flags.ConfigPath`/`WARPCODE_CONFIG`) → `Defaults()`. Env/flag list values are comma-separated.
 - No new `TODO`/`FIXME` without a linked issue.
 - New log events must be listed in `ARCHITECTURE.md §13`; every rotation logs one structured `event=rotation` line with `reason`, `old_ip`, `new_ip`, `duration_ms`, `verified`.
 - Tests must clean up goroutines via `t.Cleanup`.

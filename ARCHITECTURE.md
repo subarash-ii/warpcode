@@ -369,7 +369,7 @@ verify_url    = "https://cloudflare.com/cdn-cgi/trace"
 [opencode]
 log_path         = ""                 # auto-detect if empty
 db_path          = ""                 # auto-detect if empty
-log_patterns     = ["FreeUsageLimitError", "Free usage limit reached", "QuotaExceeded"]
+log_patterns     = ["FreeUsageLimitError", "Free usage limit reached", "QuotaExceeded", "rate_limit_exceeded"]
 db_poll_interval = "30s"
 [watcher]
 dedup_window = "60s"
