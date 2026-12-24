@@ -1,0 +1,71 @@
+# AGENTS.md
+
+Guidance for AI agents working in this repository.
+
+## Project
+
+`warpcode` is a local Go CLI daemon that acts as an HTTP forward proxy for OpenCode, routes outbound traffic through Cloudflare WARP, and rotates the tunnel when OpenCode's free-tier quota is exhausted. No GUI, no MITM, no modification of OpenCode or its files.
+
+## Sources of truth
+
+- `ARCHITECTURE.md` — component boundaries, interface contracts (§6), configuration (§8), failure handling (§9). **Must not deviate from §6 without updating the document in the same commit.**
+- `PLAN.md` — milestones M0–M6 and tasks in strict order. Do not mark a task done without an automated test or documented manual check satisfying its acceptance criteria.
+
+Current status: M0 scaffolding (T0.1) is in place; packages contain only `doc.go`. Next task: T0.2 `internal/config`.
+
+## Layout
+
+```text
+cmd/warpcode/          CLI entrypoint (Cobra; run, hop, status, doctor, version)
+internal/config/       configuration loader
+internal/logging/      slog bootstrap
+internal/proxy/        loopback HTTP forward proxy (plain HTTP + CONNECT)
+internal/warp/         warp.Manager interface + tunnel pool implementation
+internal/opencode/     watcher for OpenCode log and SQLite DB
+internal/rotator/      rotation state machine and safety rails
+internal/control/      local control API (Unix socket / named pipe)
+internal/quota/        shared quota signal types
+```
+
+`docs/` and `.github/workflows/` are planned for M6.
+
+## Commands
+
+```sh
+go build ./...
+go test ./...            # use -race where cgo/gcc is available (required by DoD)
+go vet ./...
+make build               # bin/warpcode
+make test                # go test -race ./...
+make lint                # golangci-lint run ./...
+```
+
+On Windows without gcc, `-race` and `make test` fail; plain `go test ./...` works.
+
+## Non-negotiable invariants
+
+- **Loopback only.** The proxy and control listeners bind to loopback addresses; non-loopback requires explicit `--allow-non-loopback`.
+- **Read-only observation.** Never write to `opencode.log` or `opencode.db`.
+- **No MITM.** Never decrypt TLS; `CONNECT` tunnels are opaque.
+- **Single owner.** Only `internal/rotator` calls `warp.Manager` lifecycle methods (`Drain`); proxy only calls `DialContext`/`Current`.
+- **Concurrency.** No shared mutable state except via channels and `atomic.Pointer[Stats]`. Every goroutine takes a `context.Context` and exits promptly on cancellation; use tickers, not `time.Sleep`, in shutdown paths.
+- **Safety rails.** Respect cooldown (`min_interval`), hourly cap (`max_per_hour`), and backoff (`2s → 8s → 32s`, max 3 attempts, then `Failed`) from `ARCHITECTURE.md §5.6`.
+- **Interfaces are frozen.** Types and interfaces in `ARCHITECTURE.md §6` are contracts; changing one requires editing that section in the same commit.
+
+## Conventions
+
+- Go 1.22+; standard library `log/slog` for logging; `modernc.org/sqlite` (no cgo); `stretchr/testify` for tests; `cobra` for CLI; `BurntSushi/toml` for config.
+- Respect pinned dependencies in `ARCHITECTURE.md §11`; new dependencies should be justified.
+- Exported symbols have godoc comments. Config validation reports all invalid fields at once and rejects unknown TOML keys.
+- No new `TODO`/`FIXME` without a linked issue.
+- New log events must be listed in `ARCHITECTURE.md §13`; every rotation logs one structured `event=rotation` line with `reason`, `old_ip`, `new_ip`, `duration_ms`, `verified`.
+- Tests must clean up goroutines via `t.Cleanup`.
+- Keep changes consistent with the existing package layout and naming.
+
+## Definition of Done
+
+1. `go build ./...` succeeds and tests pass with `-race` (where supported).
+2. Unit tests cover each acceptance criterion of the task.
+3. `golangci-lint run` is clean.
+4. Exported symbols documented; no undocumented TODOs.
+5. If an interface from `ARCHITECTURE.md §6` changed, the doc was updated in the same commit.
