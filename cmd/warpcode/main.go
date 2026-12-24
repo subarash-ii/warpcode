@@ -37,6 +37,7 @@ func newRootCmdWithManager(ver string, newManager managerFactory) *cobra.Command
 		SilenceErrors: true,
 	}
 	root.AddCommand(newRunCmd(newManager))
+	root.AddCommand(newHopCmd(sendHopSignal))
 	root.AddCommand(newDoctorCmd())
 	root.AddCommand(&cobra.Command{
 		Use:   "version",

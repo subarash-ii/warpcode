@@ -78,8 +78,15 @@ func newRunCmd(newManager managerFactory) *cobra.Command {
 }
 
 func runDaemon(ctx context.Context, cfg *config.Config, proxyOpts proxy.Options, logger *slog.Logger, newManager managerFactory) error {
+	return runDaemonWithSignals(ctx, cfg, proxyOpts, logger, newManager, newHopSignalChannel)
+}
+
+func runDaemonWithSignals(ctx context.Context, cfg *config.Config, proxyOpts proxy.Options, logger *slog.Logger, newManager managerFactory, hopSignals hopSignalSource) error {
 	if newManager == nil {
 		newManager = newWarpManager
+	}
+	if hopSignals == nil {
+		hopSignals = newHopSignalChannel
 	}
 	manager, err := newManager(cfg)
 	if err != nil {
@@ -97,7 +104,28 @@ func runDaemon(ctx context.Context, cfg *config.Config, proxyOpts proxy.Options,
 	if err != nil {
 		return err
 	}
+
+	pidPath := pidFilePath()
+	if err := writePIDFile(pidPath); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("write pid file: %w", err)
+	}
+	defer removePIDFile(pidPath)
+
 	logger.Info("proxy listening", "addr", ln.Addr().String())
+
+	signals, stopSignals := hopSignals()
+	defer stopSignals()
+	hopCtx, cancelHop := context.WithCancel(ctx)
+	hopDone := make(chan struct{})
+	go func() {
+		defer close(hopDone)
+		runHopSignalLoop(hopCtx, signals, manager, logger)
+	}()
+	defer func() {
+		cancelHop()
+		<-hopDone
+	}()
 
 	if err := srv.Serve(ctx, ln); err != nil {
 		logger.Error("proxy stopped with error", "err", err)

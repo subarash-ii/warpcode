@@ -2,7 +2,7 @@
 
 A local CLI daemon that acts as an HTTP forward proxy for [OpenCode](https://opencode.ai/), routing its outbound traffic through Cloudflare WARP and rotating the egress IP when the free-tier quota is exhausted.
 
-> Project status: early development (M0–M1 complete, M2 in progress).
+> Project status: early development (M0–M2 complete, M3 in progress).
 
 ## Documentation
 

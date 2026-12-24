@@ -26,6 +26,11 @@ type fakeWarpManager struct {
 	closeCalls int
 	closeErr   error
 	dialFn     func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	current    warp.TunnelInfo
+	drainCalls []string
+	drainErr   error
+	drainFn    func(ctx context.Context, id string) error
 }
 
 func newFakeWarpManager() *fakeWarpManager {
@@ -44,11 +49,35 @@ func (f *fakeWarpManager) DialContext(ctx context.Context, network, addr string)
 }
 
 func (f *fakeWarpManager) Current() warp.TunnelInfo {
-	return warp.TunnelInfo{}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.current
 }
 
-func (f *fakeWarpManager) Drain(context.Context, string) error {
-	return nil
+func (f *fakeWarpManager) setCurrent(info warp.TunnelInfo) {
+	f.mu.Lock()
+	f.current = info
+	f.mu.Unlock()
+}
+
+func (f *fakeWarpManager) Drain(ctx context.Context, id string) error {
+	f.mu.Lock()
+	f.drainCalls = append(f.drainCalls, id)
+	fn := f.drainFn
+	err := f.drainErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, id)
+	}
+	return err
+}
+
+func (f *fakeWarpManager) drained() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.drainCalls))
+	copy(out, f.drainCalls)
+	return out
 }
 
 func (f *fakeWarpManager) Health(context.Context) error {
@@ -78,6 +107,7 @@ func (f *fakeWarpManager) closed() int {
 }
 
 func TestRunCommandRoutesProxyThroughManagerAndClosesIt(t *testing.T) {
+	setRuntimeDir(t)
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "through-manager")
 	}))

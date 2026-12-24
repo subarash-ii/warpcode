@@ -33,6 +33,13 @@ func writeConfig(t *testing.T, contents string) string {
 	return path
 }
 
+func setRuntimeDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	return dir
+}
+
 func TestVersionCommand(t *testing.T) {
 	root := newRootCmd("1.2.3-test")
 	var out bytes.Buffer
@@ -69,6 +76,7 @@ func TestRunRejectsNonLoopbackListenAddr(t *testing.T) {
 }
 
 func TestRunStartsProxyAndStopsOnContextCancel(t *testing.T) {
+	setRuntimeDir(t)
 	addr := freeAddr(t)
 	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\n")
 
