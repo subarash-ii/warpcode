@@ -101,13 +101,7 @@ func NewPool(opts Options) (*Pool, error) {
 	if opts.PoolSize <= 0 {
 		return nil, errors.New("warp: pool size must be at least 1")
 	}
-	warpOpts := warppool.Options{
-		Min:        opts.PoolSize,
-		Max:        opts.PoolSize,
-		StateDir:   opts.StateDir,
-		ListenBase: opts.ListenBase,
-	}
-	raw, err := warppool.New(warpOpts)
+	raw, err := warppool.New(warpPoolOptions(opts))
 	if err != nil {
 		return nil, fmt.Errorf("warp: create pool: %w", err)
 	}
@@ -116,6 +110,19 @@ func NewPool(opts Options) (*Pool, error) {
 		verifyURL = defaultVerifyURL
 	}
 	return newPoolWithBackend(&warpPoolBackend{pool: raw}, verifyURL, defaultPollPeriod, defaultHealthLimit), nil
+}
+
+// warpPoolOptions converts warp.Options into warp-pool options. The fixed
+// endpoint list lets warp-pool switch WARP ingress on each replay so the
+// egress IP changes instead of reusing the same NAT address.
+func warpPoolOptions(opts Options) warppool.Options {
+	return warppool.Options{
+		Min:        opts.PoolSize,
+		Max:        opts.PoolSize,
+		StateDir:   opts.StateDir,
+		ListenBase: opts.ListenBase,
+		Endpoints:  []string{"162.159.198.1:500", "162.159.198.2:500"},
+	}
 }
 
 // DialContext dials through the current active tunnel.

@@ -330,3 +330,12 @@ func TestNewPoolRejectsInvalidPoolSize(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, p)
 }
+
+func TestWarpPoolOptionsRotateEndpoints(t *testing.T) {
+	opts := warpPoolOptions(Options{
+		PoolSize:   1,
+		StateDir:   t.TempDir(),
+		ListenBase: "127.0.0.1:51367",
+	})
+	require.Equal(t, []string{"162.159.198.1:500", "162.159.198.2:500"}, opts.Endpoints)
+}
