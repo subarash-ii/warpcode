@@ -188,7 +188,7 @@ Both strategies are idempotent and deduplicated by a source-specific fingerprint
 - DB: `provider.free-limit`, `status = 'error' AND code = 'quota'`
     
 
-If one source (log or DB) is missing, the watcher keeps running on the other and logs a single warning. If both are missing, startup fails.
+If one source (log or DB) is missing or unconfigured, the watcher keeps running on the other and logs a single warning. If both are missing, startup fails with a clear error.
 
 ### 5.6 `internal/rotator` — Rotation orchestrator
 

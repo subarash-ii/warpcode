@@ -18,20 +18,20 @@ High-level architecture (planned/full): OpenCode → local forward proxy (`inter
 
 ## 2. Current Objective
 
-The next task in strict `PLAN.md` order is **T3.3 Composite watcher** in `internal/opencode/watcher.go` (plus tests, e.g. `internal/opencode/watcher_test.go`).
+The next task in strict `PLAN.md` order is **T4.1 Rotator state machine** in `internal/rotator/rotator.go` + `internal/rotator/rotator_test.go`.
 
-Expected outcome for T3.3:
+Expected outcome for T4.1:
 
-- Implement the frozen `Watcher` interface from `ARCHITECTURE.md §6.3` (`Watch(ctx) (<-chan quota.Signal, error)`).
-- Merge log and DB watcher signals into one channel.
-- Handle one missing source: warn once and keep running on the other source.
-- Fail startup only if neither log nor DB source is usable.
-- Tests cover: only log present, only DB present, and neither present (clear startup error).
+- Implement the frozen `Controller` interface from `ARCHITECTURE.md §6.4` (`Trigger`, `Stats`) and `Result`/`Stats`/`ErrRateLimited`/`ErrHourlyCap`/`ErrFailed`.
+- Implement the state machine per `ARCHITECTURE.md §5.6` with `atomic.Pointer[Stats]` counters.
+- Only `internal/rotator` calls `warp.Manager` lifecycle methods (`Drain`).
+- Tests cover cooldown `ErrRateLimited`, hourly cap `ErrHourlyCap`, drain failure retry/backoff (`Stats.Failures == 2`, final `Active`), and third consecutive failure entering `Failed` with subsequent triggers returning `ErrFailed`.
 
 Recently completed prerequisites:
 
 - **T3.1** `internal/quota` types and `internal/opencode/watcher_log.go` + tests (commit `3dfd28f`), using `nxadm/tail`. On Windows the log tail uses polling because fsnotify cannot watch a single file path there.
 - **T3.2** `internal/opencode/watcher_db.go` + tests: read-only `modernc.org/sqlite` polling of v2 `session_message` / v1 `message` rows matching `provider.free-limit` or JSON `status = 'error' AND code = 'quota'`; `SQLITE_BUSY` skips the poll cycle with a debug log; distinct rows emit once while continuously present and may re-emit after disappearing longer than `dedup_window`.
+- **T3.3** `internal/opencode/watcher.go` + tests: frozen `Watcher` interface, `NewWatcher(WatcherOptions)` composing `LogWatcher` and `DBWatcher`; merges both channels, treats missing/unconfigured source as unavailable with one warning and runs on the other, returns a clear `no usable source` error when neither is usable.
 
 Planned openhop-parity requirements in M4 are still not implemented:
 
@@ -41,14 +41,14 @@ Planned openhop-parity requirements in M4 are still not implemented:
 
 ## 3. Current Project State
 
-Verified repository state: branch `dev`. `HANDOFF.md` is tracked and updated/committed as part of completed tasks. Latest task commits: `3dfd28f` (T3.1) and T3.2 (current commit).
+Verified repository state: branch `dev`. `HANDOFF.md` is tracked and updated/committed as part of completed tasks. Latest task commits: `3dfd28f` (T3.1), T3.2, and T3.3 (current commit).
 
 Implemented and tested:
 
 - `internal/config`: full configuration loading, defaults, precedence, env/flag overrides, validation, unknown TOML key rejection.
 - `internal/logging`: structured slog bootstrap with text/JSON handlers and file/stderr sink.
 - `internal/quota`: frozen `Reason` constants and `Signal` type per `ARCHITECTURE.md §6.1`.
-- `internal/opencode`: `LogWatcher` (tail, line dedup, rotation handling, Windows polling) and `DBWatcher` (read-only SQLite polling, v1/v2 message tables, `SQLITE_BUSY` debug skip, per-row dedup). Composite `Watcher` is not implemented yet (T3.3).
+- `internal/opencode`: `LogWatcher` (tail, line dedup, rotation handling, Windows polling), `DBWatcher` (read-only SQLite polling, v1/v2 message tables, `SQLITE_BUSY` debug skip, per-row dedup), and composite `CompositeWatcher` implementing frozen `Watcher` via `NewWatcher(WatcherOptions)` (merged channel, warn-once on one unavailable source, clear error when neither is usable).
 - `internal/proxy`: loopback HTTP forward proxy with plain HTTP via `http.Transport.RoundTrip`, opaque HTTPS via `CONNECT` + `Hijack`, tunnel draining/force-close shutdown.
 - `internal/warp`: frozen `warp.Manager` interface (`manager.go`) and `Pool` backed by `mzzsfy/warp-pool` (`pool.go`).
 - `cmd/warpcode`: root CLI with `run`, `hop`, `doctor`, `version`; no `status` command yet.
@@ -63,7 +63,7 @@ Runtime behavior available now:
 - `warpcode hop` on Linux/WSL triggers a `Drain`; log line is `event=rotation reason=manual old_ip=... new_ip=... duration_ms=... verified=false`.
 - `warp.impl = "cloudflare-warp"` is accepted by config validation but `newWarpManager` returns `not supported yet`; only `warp-pool` works.
 
-Verified checks at latest commit (T3.2):
+Verified checks at latest commit (T3.3):
 
 - `go test -race -count=1 ./...` passed (all packages).
 - `go vet ./...` clean.
@@ -74,7 +74,7 @@ Verified checks at latest commit (T3.2):
 
 Not yet implemented:
 
-- `internal/rotator` and `internal/control` are placeholder `doc.go` files only; `internal/opencode` has log and DB watchers but no composite `Watcher` yet.
+- `internal/rotator` and `internal/control` are placeholder `doc.go` files only; `internal/opencode` watcher stack is complete but not yet wired into `warpcode run`.
 - No rotation state machine, control socket, `status` command, or automatic quota rotation.
 - T4.2 IPv6-first resolution / `/64` normalization and T4.3 verification/retry are planned but not coded.
 - `doctor` egress check is direct (`http.Client` without WARP/proxy); it does not print the observed egress IP or check WARP ranges. This does not yet satisfy the `T2.1` acceptance line about doctor showing a Cloudflare WARP egress IP.
@@ -83,7 +83,8 @@ Not yet implemented:
 
 Commits on `dev` (most recent first):
 
-- T3.2 feat(opencode): implement DB poll watcher (current commit)
+- T3.3 feat(opencode): implement composite watcher (current commit)
+- feat(opencode): implement DB poll watcher (T3.2)
 - `3dfd28f` feat(opencode): implement log tail watcher (T3.1)
 - `b910900` docs(plan): require IPv6-first egress and verified rotation
 - `9f0f47e` fix(warp): rotate WARP endpoints on tunnel replay
@@ -101,8 +102,8 @@ Commits on `dev` (most recent first):
 
 Milestone/task status:
 
-- Completed: M0 (T0.1–T0.3), M1 (T1.1–T1.3), M2 (T2.1–T2.3), endpoint rotation fix, docs update for openhop parity, T3.1 log tail watcher, T3.2 DB poll watcher.
-- Not started: M3 remaining T3.3 composite watcher, M4 (T4.1–T4.4), M5 (T5.1–T5.3), M6 (T6.1–T6.3).
+- Completed: M0 (T0.1–T0.3), M1 (T1.1–T1.3), M2 (T2.1–T2.3), endpoint rotation fix, docs update for openhop parity, T3.1 log tail watcher, T3.2 DB poll watcher, T3.3 composite watcher (M3 complete).
+- Not started: M4 (T4.1–T4.4), M5 (T5.1–T5.3), M6 (T6.1–T6.3).
 
 Key implementation details:
 
@@ -127,7 +128,7 @@ Key implementation details:
   - `internal/proxy/` — forward proxy.
   - `internal/warp/` — `Manager` + `warp-pool` implementation.
   - `internal/quota/` — frozen signal types.
-  - `internal/opencode/` — `LogWatcher` + `DBWatcher` implemented; composite `Watcher` pending T3.3.
+  - `internal/opencode/` — `LogWatcher`, `DBWatcher`, and `CompositeWatcher`/`Watcher` implemented (M3 complete).
   - `internal/rotator/`, `internal/control/` — placeholders only.
 - `warp-pool` behavior relevant to this project:
   - Userspace WARP via `amz`; no system WARP/`warp-cli`/TUN required.
@@ -159,8 +160,8 @@ Key implementation details:
 
 Confirmed limitations/gaps of current code:
 
-- No automatic rotator; log and DB watchers are implemented individually, but no composite watcher, daemon wiring, or quota-triggered rotation yet.
-- `internal/rotator` and `internal/control` are placeholders; `internal/opencode` lacks the composite `Watcher` until T3.3.
+- No automatic rotator; the composite watcher exists but is not yet wired into the daemon and there is no quota-triggered rotation yet.
+- `internal/rotator` and `internal/control` are placeholders.
 - Manual `hop` does not verify the new egress identity and does not retry if unchanged; `handleHop` logs `verified=false` unconditionally.
 - No IPv6-first destination resolution; `DialContext` passes the original target to `warp-pool`, and `egressIP` prefers IPv4, so logs/`Current().IP` may show the same shared IPv4 while the IPv6 `/64` changed.
 - `doctor` checks direct egress with `net/http` without the WARP manager and does not display an egress IP or validate Cloudflare ranges; this is a gap against T2.1 acceptance wording.
@@ -186,12 +187,12 @@ Completed:
 - `fix(warp): rotate WARP endpoints on tunnel replay` (`9f0f47e`).
 - Plan/architecture openhop-parity update (`b910900`).
 - **T3.1** Log tail watcher (`internal/quota`, `internal/opencode/watcher_log.go`, tests) — `3dfd28f`.
-- **T3.2** DB poll watcher (`internal/opencode/watcher_db.go`, tests) — current commit.
+- **T3.2** DB poll watcher (`internal/opencode/watcher_db.go`, tests).
+- **T3.3** Composite watcher (`internal/opencode/watcher.go`, tests) — current commit.
 
 Not started (in order):
 
-- **T3.3** Composite watcher (`internal/opencode/watcher.go`, tests) — next.
-- **T4.1** Rotator state machine (`internal/rotator/rotator.go`, tests).
+- **T4.1** Rotator state machine (`internal/rotator/rotator.go`, tests) — next.
 - **T4.2** IPv6-first egress identity (`internal/warp/dial.go`, `pool.go`, tests; config `verify_url` default update).
 - **T4.3** Verified rotation with retry (`internal/rotator/verify.go`, `rotator.go`, tests).
 - **T4.4** Wire watcher + manual hop through `Controller.Trigger` (`cmd/warpcode/run.go`, `hop.go`).
@@ -200,15 +201,14 @@ Not started (in order):
 
 ## 9. Next Steps
 
-1. Start **T3.3** with TDD:
-   - Add `internal/opencode/watcher.go` implementing the frozen `Watcher` interface (`Watch(ctx) (<-chan quota.Signal, error)`).
-   - Compose `LogWatcher` and `DBWatcher`: if both sources are usable, merge both channels into one output channel; if one is missing/unusable, warn once and run on the other; if neither is usable, fail startup with a clear error.
-   - Constructors should accept config-derived options (paths, patterns, poll interval, dedup window, logger) so `run.go` can wire it in T4.4.
-   - Tests: only log present (DB absence does not fail startup), only DB present (log absence does not fail startup), neither present (startup fails with clear error), merged signals from both sources, goroutine cleanup via `t.Cleanup`.
-2. Run verification after T3.3:
+1. Start **T4.1** with TDD in `internal/rotator`:
+   - Implement frozen `Controller`, `Result`, `Stats`, errors, and state machine per `ARCHITECTURE.md §5.6`/`§6.4`; counters via `atomic.Pointer[Stats]`.
+   - Use injectable clock/backoff/manager in tests so cooldown, hourly cap, retry, and `Failed` paths are deterministic and fast.
+   - Tests cover all T4.1 acceptance criteria, including mock manager failing `Drain` twice then succeeding (`Failures == 2`, final `Active`) and third consecutive failure entering `Failed` with `ErrFailed`.
+2. Run verification after T4.1 and each task:
    - `go test -race ./...` (with MSYS2 gcc PATH on Windows), `go vet ./...`, `gofmt -l .`, `golangci-lint run ./...`, `go build ./...`.
    - Commit on `dev`, update `AGENTS.md`/`HANDOFF.md`, and include `HANDOFF.md` in the commit.
-3. Continue M4 in updated order T4.1 → T4.2 → T4.3 → T4.4; do not skip the IPv6-first and verification/retry requirements added at `b910900`.
+3. Continue M4 in order T4.1 → T4.2 → T4.3 → T4.4; do not skip the IPv6-first and verification/retry requirements added at `b910900`.
 4. When implementing T4.2/T4.3, update `warp.TunnelInfo.IP`/`Result` comments/behavior as described in `ARCHITECTURE.md §5.4`, `§5.6`, `§6.2`, `§6.4`, `§8`, `§9`; preserve frozen method signatures.
 
 ## 10. Additional Technical Notes
