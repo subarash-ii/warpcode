@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -15,7 +16,7 @@ import (
 )
 
 const (
-	defaultVerifyURL   = "https://cloudflare.com/cdn-cgi/trace"
+	defaultVerifyURL   = "https://[2606:4700:4700::1111]/cdn-cgi/trace"
 	defaultPollPeriod  = 100 * time.Millisecond
 	defaultHealthLimit = 15 * time.Second
 )
@@ -64,6 +65,7 @@ type backend interface {
 // Pool implements Manager over a tunnel pool backend.
 type Pool struct {
 	backend     backend
+	resolver    ipResolver
 	verifyURL   string
 	pollPeriod  time.Duration
 	healthLimit time.Duration
@@ -85,6 +87,7 @@ func newPoolWithBackend(b backend, verifyURL string, pollPeriod, healthLimit tim
 	}
 	return &Pool{
 		backend:      b,
+		resolver:     newTunnelResolver(b.DialContext),
 		verifyURL:    verifyURL,
 		pollPeriod:   pollPeriod,
 		healthLimit:  healthLimit,
@@ -125,9 +128,10 @@ func warpPoolOptions(opts Options) warppool.Options {
 	}
 }
 
-// DialContext dials through the current active tunnel.
+// DialContext dials through the current active tunnel, preferring IPv6 for
+// hostname targets as described in ARCHITECTURE.md §5.4.
 func (p *Pool) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return p.backend.DialContext(ctx, network, addr)
+	return p.dialIPv6First(ctx, network, addr)
 }
 
 // Current returns the active tunnel's metadata without blocking.
@@ -157,7 +161,7 @@ func (p *Pool) Current() TunnelInfo {
 
 	return TunnelInfo{
 		ID:      lid,
-		IP:      inst.IP,
+		IP:      normalizeEgress(inst.IP),
 		Since:   since,
 		Healthy: inst.Status == statusNormal,
 	}
@@ -357,16 +361,40 @@ func toWarpStatus(s tunnelStatus) warppool.Status {
 }
 
 func egressIP(e warppool.Egress) string {
-	switch {
-	case e.V4.Is4():
-		return e.V4.String()
-	case e.V6.Is6():
-		return e.V6.String()
-	case e.V4.IsValid():
-		return e.V4.String()
-	case e.V6.IsValid():
-		return e.V6.String()
-	default:
+	if e.V6.IsValid() {
+		if v6 := e.V6.Unmap(); v6.Is6() {
+			return normalizeEgressAddr(v6)
+		}
+	}
+	if e.V4.IsValid() {
+		return normalizeEgressAddr(e.V4.Unmap())
+	}
+	return ""
+}
+
+// normalizeEgress normalizes a quota-relevant egress identity string: IPv6
+// addresses are masked to their /64 prefix, IPv4 addresses are kept in full.
+// Empty or unparsable input is returned unchanged.
+func normalizeEgress(raw string) string {
+	if raw == "" {
 		return ""
 	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return raw
+	}
+	return normalizeEgressAddr(addr)
+}
+
+func normalizeEgressAddr(addr netip.Addr) string {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return ""
+	}
+	if addr.Is6() {
+		if prefix, err := addr.Prefix(64); err == nil {
+			return prefix.String()
+		}
+	}
+	return addr.String()
 }

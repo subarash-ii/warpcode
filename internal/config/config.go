@@ -97,7 +97,7 @@ func Defaults() Config {
 			Impl:         "warp-pool",
 			PoolSize:     1,
 			VerifyEgress: true,
-			VerifyURL:    "https://cloudflare.com/cdn-cgi/trace",
+			VerifyURL:    "https://[2606:4700:4700::1111]/cdn-cgi/trace",
 		},
 		OpenCode: OpenCodeConfig{
 			LogPath: "",

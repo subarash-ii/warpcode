@@ -6,10 +6,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
+	warppool "github.com/mzzsfy/warp-pool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -256,18 +258,53 @@ func TestDrainUnknownTunnelReturnsError(t *testing.T) {
 	require.Zero(t, backend.setStatusCalls())
 }
 
-func TestDialContextDelegatesToBackend(t *testing.T) {
+func TestDialContextDelegatesLiteralTargetToBackend(t *testing.T) {
 	backend := newFakeBackend(backendInstance{ID: "0", Status: statusNormal, IP: "203.0.113.10"})
 	want := errors.New("dial failed")
 	backend.dialFn = func(_ context.Context, network, addr string) (net.Conn, error) {
 		require.Equal(t, "tcp", network)
-		require.Equal(t, "example.com:443", addr)
+		require.Equal(t, "203.0.113.5:443", addr)
 		return nil, want
 	}
 	p := newTestPool(backend, "")
 
-	_, err := p.DialContext(context.Background(), "tcp", "example.com:443")
+	_, err := p.DialContext(context.Background(), "tcp", "203.0.113.5:443")
 	require.ErrorIs(t, err, want)
+}
+
+func TestEgressIPPrefersIPv6AndMasksTo64(t *testing.T) {
+	e := warppool.Egress{
+		V4: netip.MustParseAddr("104.28.201.202"),
+		V6: netip.MustParseAddr("2a09:bac5:592c:52d::84:85"),
+	}
+	require.Equal(t, "2a09:bac5:592c:52d::/64", egressIP(e))
+}
+
+func TestEgressIPFallsBackToIPv4(t *testing.T) {
+	e := warppool.Egress{V4: netip.MustParseAddr("104.28.201.202")}
+	require.Equal(t, "104.28.201.202", egressIP(e))
+}
+
+func TestCurrentNormalizesIPv6Identity(t *testing.T) {
+	backend := newFakeBackend(backendInstance{
+		ID:     "0",
+		Status: statusNormal,
+		IP:     "2a09:bac5:592c:52d::84:85",
+	})
+	p := newTestPool(backend, "")
+
+	require.Equal(t, "2a09:bac5:592c:52d::/64", p.Current().IP)
+}
+
+func TestCurrentKeepsFullIPv4Identity(t *testing.T) {
+	backend := newFakeBackend(backendInstance{
+		ID:     "0",
+		Status: statusNormal,
+		IP:     "104.28.201.202",
+	})
+	p := newTestPool(backend, "")
+
+	require.Equal(t, "104.28.201.202", p.Current().IP)
 }
 
 func TestHealthUsesPoolDialer(t *testing.T) {
