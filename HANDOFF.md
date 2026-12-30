@@ -18,15 +18,16 @@ High-level architecture (planned/full): OpenCode → local forward proxy (`inter
 
 ## 2. Current Objective
 
-The next task in strict `PLAN.md` order is **T5.3 SIGHUP compatibility** in `cmd/warpcode/run.go`; T5.1 and T5.2 are complete.
+The next task in strict `PLAN.md` order is **T6.1 Failure injection suite** in `internal/rotator/integration_test.go`; M5 (T5.1–T5.3) is complete.
 
-Expected outcome for T5.3:
+Expected outcome for T6.1:
 
-- `SIGHUP` continues to route through `Controller.Trigger(quota.ReasonManual)` exactly like `warpcode hop` (already retained in `runHopSignalLoop`/`handleHop` from T4.4).
-- Acceptance: `kill -HUP <pid>` triggers a rotation, same as `warpcode hop`; add an automated or documented Linux/WSL check for this after the hop rewrite.
+- End-to-end tests with a fake `warp.Manager` covering: drain timeout, quota-relevant egress identity unchanged on all retries, `warp=off` trace leak, DB locked, log rotated (file renamed while tailing), control socket stale, and both sources missing at startup.
+- Acceptance: all cases assert observable outcomes (logs, stats, final state) and leave no goroutine running after `t.Cleanup`.
 
 Recently completed:
 
+- **T5.3** `cmd/warpcode/run.go` + tests: SIGHUP continues to route through `Controller.Trigger(quota.ReasonManual)` via `runHopSignalLoop`/`handleHop`, exactly like `POST /hop`. The hop signal handler is now registered **before** the PID file is published, closing the startup race where `kill -HUP` on a freshly read PID could hit the default terminate action. Added an ordering regression test plus a Unix subprocess integration test that runs the daemon, sends a real `kill -HUP <pid>`, and observes the rotation through the control API; live WSL check confirmed `kill -HUP` produces the same rotation as `warpcode hop`.
 - **T5.2** `cmd/warpcode/hop.go` rewrite, `status.go`, `exit.go`, `main.go`, tests: `hop` and `status` load config (`--config`), resolve `control.socket_path` via `control.ResolveSocketPath`, and talk to the daemon over the control socket. `hop` prints the rotation result; `status` pretty-prints the JSON snapshot. Error mapping: daemon unreachable → exit 2 (`control.ErrNotRunning`), cooldown/hourly cap → exit 3 with `retry after ...` (cap reset printed as remaining duration), other errors → exit 1; `main` uses `exitCode(err)`. End-to-end tests cover status counters, hop, cooldown refusal (no second Drain), hourly-cap exit 3, and no-daemon exit 2. PID-file write/remove/cleanup and SIGHUP loop retained.
 - **T5.1** `internal/control/server.go`, `client.go`, `socket_unix.go`, `socket_windows.go`, tests, plus `rotator.RetryAfter` and daemon wiring: HTTP control API per `ARCHITECTURE.md §5.7` on Unix domain socket (`$XDG_RUNTIME_DIR/warpcode.sock` fallback `/tmp/warpcode-<uid>.sock`) or Windows named pipe (`\\.\pipe\warpcode` via `github.com/Microsoft/go-winio v0.6.4`). Routes: `GET /status` (all `Stats` fields + `tunnel_id`, `ip`, `uptime`, `watcher_healthy`), `POST /hop` (`Controller.Trigger(manual)`, JSON `{ok, result}`), `GET /healthz` (200/503 based on watcher health); 429 with `Retry-After` for `ErrRateLimited`/`ErrHourlyCap`, 409 for `ErrFailed`, 500 otherwise. Stale Unix socket cleanup checks `EADDRINUSE`, socket mode, and mtime older than process start, then unlinks and rebinds. `warpcode run` now starts the control server alongside proxy/watcher/rotator, reports watcher health via atomic flag, removes socket/pipe on shutdown. `Rotator.RetryAfter(err)` computes cooldown remaining or hourly-cap reset without changing the frozen `Controller` interface.
 
@@ -38,11 +39,11 @@ Recently completed:
 - **T3.2** `internal/opencode/watcher_db.go` + tests: read-only `modernc.org/sqlite` polling of v2 `session_message` / v1 `message` rows matching `provider.free-limit` or JSON `status = 'error' AND code = 'quota'`; `SQLITE_BUSY` skips the poll cycle with a debug log; distinct rows emit once while continuously present and may re-emit after disappearing longer than `dedup_window`.
 - **T3.3** `internal/opencode/watcher.go` + tests: frozen `Watcher` interface, `NewWatcher(WatcherOptions)` composing `LogWatcher` and `DBWatcher`; merges both channels, treats missing/unconfigured source as unavailable with one warning and runs on the other, returns a clear `no usable source` error when neither is usable.
 
-M4 is complete. M5: T5.1 and T5.2 complete; T5.3 remains.
+M4 and M5 are complete (T5.1–T5.3); M6 remains.
 
 ## 3. Current Project State
 
-Verified repository state: branch `dev`. `HANDOFF.md` is tracked and updated/committed as part of completed tasks. Latest task commits: `3dfd28f` (T3.1), T3.2, T3.3, `048e2a3` (T4.1), `e85f5e1` (T4.2), `9162ba1` (T4.3), `e29c500` (T4.4), and T5.1+T5.2 (current commit).
+Verified repository state: branch `dev`. `HANDOFF.md` is tracked and updated/committed as part of completed tasks. Latest task commits: `3dfd28f` (T3.1), T3.2, T3.3, `048e2a3` (T4.1), `e85f5e1` (T4.2), `9162ba1` (T4.3), `e29c500` (T4.4), `3819725` (T5.1+T5.2), and T5.3 (current commit).
 
 Implemented and tested:
 
@@ -55,7 +56,7 @@ Implemented and tested:
 - `internal/rotator`: frozen `Controller` interface and `Rotator` state machine (`rotator.go`, `verify.go`) with injectable manager/clock/sleep/logger, cooldown, rolling hourly cap, drain+verify retry backoff, `Failed` state, atomic stats snapshot, trace-based identity verification, and structured rotation logs; `RetryAfter(err)` reports cooldown remaining or hourly-cap reset for HTTP 429 responses.
 - `internal/control`: HTTP control server and client over Unix socket (`socket_unix.go`) or Windows named pipe (`socket_windows.go`, `go-winio`). Routes `GET /status`, `POST /hop`, `GET /healthz`; stale Unix socket cleanup; `Retry-After` on 429. `Start`/`Listen`/`Serve` pattern matches `internal/proxy`; `Client` has `Status`, `Hop`, `Healthz` and typed `RateLimitError`/`ErrNotRunning`.
 - `cmd/warpcode`: root CLI with `run`, `hop`, `status`, `doctor`, `version`; `exitCode(err)` maps typed `exitError` codes (hop/status no daemon → 2, rate limited/hourly cap → 3, other → 1).
-- `warpcode run`: creates `warp.Manager`, `rotator.Rotator`, OpenCode watcher, and control server before serving, injects `manager.DialContext` into proxy, writes atomic PID file, starts watcher→`Controller.Trigger`, SIGHUP→`Controller.Trigger(manual)`, and control HTTP server on the resolved socket/pipe; closes manager, watcher, and control server on shutdown.
+- `warpcode run`: creates `warp.Manager`, `rotator.Rotator`, OpenCode watcher, and control server before serving, injects `manager.DialContext` into proxy, installs the SIGHUP→`Controller.Trigger(manual)` handler before publishing the atomic PID file, starts watcher→`Controller.Trigger` and the control HTTP server on the resolved socket/pipe; closes manager, watcher, control server, and signal loop on shutdown.
 - `warpcode hop`: loads config (`--config`), calls `Client.Hop` over the control socket (`POST /hop`), prints old/new identity and `verified=true|false`; maps `ErrNotRunning` → exit 2 and cooldown/hourly cap → exit 3 with remaining wait. `warpcode status`: loads config, calls `GET /status`, pretty-prints the JSON snapshot; daemon absent → exit 2.
 - `warpcode doctor`: checks config load, proxy port free, OpenCode log/DB files, and direct egress reachability to `warp.verify_url` (default now IPv6-literal Cloudflare trace).
 - Endpoint rotation fix (`9f0f47e`): `warpPoolOptions` passes fixed WARP endpoints `162.159.198.1:500` and `162.159.198.2:500` to `warp-pool`, so replay switches ingress endpoint.
@@ -66,13 +67,15 @@ Runtime behavior available now:
 - `warpcode hop` on Linux/WSL talks to the running daemon's control socket, which triggers `Controller.Trigger(manual)` with the same verified Drain+verify retry path; successful rotations log `event=rotation reason=manual old_ip=... new_ip=... duration_ms=... verified=true` (plus `rotation_verified`). `warpcode status` prints live counters and watcher health from the same socket.
 - `warp.impl = "cloudflare-warp"` is accepted by config validation but `newWarpManager` returns `not supported yet`; only `warp-pool` works.
 
-Verified checks at latest commit (T5.1+T5.2):
+Verified checks at latest commit (T5.3):
 
 - `go test -race -count=1 ./...` passed (all packages).
 - `go vet ./...` clean.
 - `go build ./...` clean (Windows and `GOOS=linux` cross-build).
 - `gofmt -l .` clean.
 - `golangci-lint run ./...` reports `0 issues`.
+- Unix SIGHUP integration test (`TestSIGHUPTriggersRotationLikeManualHop`) compiled as a Linux test binary and passed in WSL Debian: real `SIGHUP` sent via `kill -HUP <pid>` caused a rotation observed through `GET /status`; helper daemon shut down cleanly on SIGTERM.
+- Live WSL check at T5.3 (Debian): started the Linux binary in `/tmp/wc-t53` with `min_interval = "0s"`; read `${XDG_RUNTIME_DIR:-/tmp}/warpcode.pid`; `kill -HUP <pid>` produced `rotations_total=1`, `state=active`, `ip=2a09:bac1:7540:28::/64`; a following `warpcode hop` completed `verified=true` and produced `rotations_total=2`, confirming SIGHUP and `hop` use the same rotation path.
 - Live WSL check at T5.1/T5.2 (Debian): started the Linux binary with `/tmp/wc-t5/control.sock`; `warpcode status --config config.toml` printed JSON (`state=idle`, `watcher_healthy=true`); `kill -9` left a stale socket, restart rebound it and status worked again; `warpcode hop` completed (`rotation complete: old_ip= new_ip=2a09:bac5:5929:52d::/64 verified=false` because the first dial had not yet observed an IP), second `hop` returned exit 3 with `rotation refused: cooldown active (retry after 10m0s)`, status showed `rotations_total=1`, `rotations_last_hour=1`, `state=active`, `ip=2a09:bac5:5929:52d::/64`; after stopping the daemon `warpcode hop` returned exit 2 with `warpcode daemon is not running`.
 - Live WSL check at T4.3/T4.4 (Debian): built Linux binary, ran `warpcode run --config config.toml --log-level debug` in `/tmp/wc-t44` with fixture OpenCode log; initial IPv6-literal trace returned `ip=2a09:bac1:7500:28::84:89`, `warp=on`; `warpcode hop` logged `event=rotation reason=manual old_ip=2a09:bac1:7500:28::/64 new_ip=2a09:bac5:5929:52d::/64 duration_ms=18354 verified=true` plus `rotation_verified`, and the post-hop trace returned `ip=2a09:bac5:5929:52d::84:a9`, `colo=KBP`, `warp=on` (different `/64`).
 - Live WSL check at T4.2: built Linux binary, ran `warpcode run --log-level debug` in `/tmp/wc-t42`, `curl -sS -x http://127.0.0.1:41987 https://cloudflare.com/cdn-cgi/trace` returned `ip=2a09:bac5:592b:52d::84:5a`, `colo=KBP`, `warp=on`, confirming IPv6-first egress through the tunnel.
@@ -80,15 +83,16 @@ Verified checks at latest commit (T5.1+T5.2):
 
 Not yet implemented:
 
-- **T5.3** SIGHUP compatibility verification: the SIGHUP → `Controller.Trigger(manual)` path is already retained in `run.go`, but the Linux `kill -HUP <pid>` acceptance check still needs to be executed/documented for this milestone.
-- `warpcode run` watcher→rotator wiring, verified manual hop, and control socket are implemented (M4 + T5.1/T5.2) and live-checked in WSL; automatic watcher-triggered rotation is covered by automated fixture tests.
+- `warpcode run` watcher→rotator wiring, verified manual hop, SIGHUP rotation, and control socket are implemented (M4 + M5) and live-checked in WSL; automatic watcher-triggered rotation is covered by automated fixture tests.
+- **M6** not started: T6.1 failure injection suite, T6.2 documentation (`README.md`, `docs/troubleshooting.md`, `docs/config.md`), T6.3 release automation.
 - `doctor` egress check remains direct (`http.Client` without WARP/proxy); it does not prove WARP egress, print the observed egress IP, or check WARP ranges, so it does not yet satisfy the `T2.1` acceptance line about doctor showing a Cloudflare WARP egress IP.
 
 ## 4. Completed Work
 
 Commits on `dev` (most recent first):
 
-- T5.1+T5.2 feat(control): add control server and socket-based hop/status (current commit)
+- T5.3 fix(cli): register SIGHUP handler before publishing pid file (current commit)
+- `3819725` feat(control): add control server and socket-based hop/status (T5.1+T5.2)
 - `e29c500` feat(cli): wire watcher and hop through rotator (T4.4)
 - `9162ba1` feat(rotator): implement verified rotation with retry (T4.3)
 - `e85f5e1` feat(warp): implement IPv6-first dialing and egress identity (T4.2)
@@ -112,8 +116,8 @@ Commits on `dev` (most recent first):
 
 Milestone/task status:
 
-- Completed: M0 (T0.1–T0.3), M1 (T1.1–T1.3), M2 (T2.1–T2.2), endpoint rotation fix, docs update for openhop parity, T3.1 log tail watcher, T3.2 DB poll watcher, T3.3 composite watcher (M3 complete), T4.1 rotator state machine, T4.2 IPv6-first egress identity, T4.3 verified rotation with retry, T4.4 watcher→rotator + verified manual hop (M4 complete), T5.1 control server/client + daemon wiring, T5.2 socket-based `hop`/`status` with exit codes.
-- Not started: T5.3 SIGHUP compatibility verification, M6 (T6.1–T6.3).
+- Completed: M0 (T0.1–T0.3), M1 (T1.1–T1.3), M2 (T2.1–T2.2), endpoint rotation fix, docs update for openhop parity, T3.1 log tail watcher, T3.2 DB poll watcher, T3.3 composite watcher (M3 complete), T4.1 rotator state machine, T4.2 IPv6-first egress identity, T4.3 verified rotation with retry, T4.4 watcher→rotator + verified manual hop (M4 complete), T5.1 control server/client + daemon wiring, T5.2 socket-based `hop`/`status` with exit codes, T5.3 SIGHUP compatibility verification (M5 complete).
+- Not started: M6 (T6.1–T6.3).
 
 Key implementation details:
 
@@ -206,17 +210,17 @@ Completed:
 - **T4.2** IPv6-first egress identity (`internal/warp/dial.go`, `pool.go`, tests; config `verify_url` default update) — `e85f5e1`.
 - **T4.3** Verified rotation with retry (`internal/rotator/verify.go`, `verify_test.go`, `rotator.go`, `rotator_test.go`) — `9162ba1`.
 - **T4.4** Wire watcher + manual hop through `Controller.Trigger` (`cmd/warpcode/run.go`, `hop.go`, tests) — `e29c500`.
-- **T5.1** Control server/client (`internal/control/`, `rotator.RetryAfter`, daemon wiring) — current commit.
-- **T5.2** Socket-based `hop`/`status` with exit codes 2/3 (`cmd/warpcode/hop.go`, `status.go`, `exit.go`) — current commit.
+- **T5.1** Control server/client (`internal/control/`, `rotator.RetryAfter`, daemon wiring) — `3819725`.
+- **T5.2** Socket-based `hop`/`status` with exit codes 2/3 (`cmd/warpcode/hop.go`, `status.go`, `exit.go`) — `3819725`.
+- **T5.3** SIGHUP compatibility, signal registration before PID publication, automated Unix SIGHUP test, live WSL `kill -HUP` check — current commit.
 
 Not started (in order):
 
-- **T5.3** SIGHUP compatibility verification.
 - **M6**: T6.1 failure injection suite, T6.2 docs, T6.3 release automation.
 
 ## 9. Next Steps
 
-1. Finish **T5.3**: add an automated Linux/WSL `kill -HUP <pid>` check (or documented manual check) proving it triggers the same `Controller.Trigger(manual)` rotation as `warpcode hop`; update docs/commit.
+1. Start **T6.1** with TDD in `internal/rotator/integration_test.go`: end-to-end failure injection cases (drain timeout, unchanged egress identity on all retries, `warp=off` trace leak, DB locked, log rotated while tailing, stale control socket, both watcher sources missing at startup), asserting logs + stats + final state and no leaked goroutines.
 2. Run verification after each task:
    - `go test -race ./...` (with MSYS2 gcc PATH on Windows), `go vet ./...`, `gofmt -l .`, `golangci-lint run ./...`, `go build ./...`, and cross-build `GOOS=linux go build ./...`.
    - Commit on `dev`, update `AGENTS.md`/`HANDOFF.md`, and include `HANDOFF.md` in the commit.
@@ -231,6 +235,7 @@ Not started (in order):
   - T4.2 live check used WSL Debian: cross-build Linux binary to `C:\Users\testb\AppData\Local\Temp\opencode\warpcode-linux-t42`, copy into `/tmp/wc-t42/warpcode`, run daemon there, poll curl until `warp=on`; cleanup kills daemon and temp `warp-state` is not committed.
   - `./warpcode hop --config config.toml` and `./warpcode status --config config.toml` use the control socket (`control.socket_path` or `$XDG_RUNTIME_DIR/warpcode.sock`). To exercise SIGHUP compatibility, read `${XDG_RUNTIME_DIR:-/tmp}/warpcode.pid` and run `kill -HUP "$(cat .../warpcode.pid)"`; both daemon and CLI must run as the same user in the same Linux/WSL namespace.
   - T5 live check used `/tmp/wc-t5` with `control.socket_path=/tmp/wc-t5/control.sock`, `kill -9` to leave a stale socket, restart to verify rebinding, `hop` then second `hop` → exit 3, stop daemon → `hop` → exit 2.
+  - T5.3 live check used `/tmp/wc-t53` with `min_interval = "0s"`: `kill -HUP "$(cat ${XDG_RUNTIME_DIR:-/tmp}/warpcode.pid)"` produced `rotations_total=1`, then `warpcode hop` produced a second verified rotation (`rotations_total=2`). The Unix SIGHUP integration test can be cross-compiled (`GOOS=linux GOARCH=amd64 go test -c -o <tmp>/warpcode-cmd.test ./cmd/warpcode`) and run in WSL (`-test.run '^TestSIGHUPTriggersRotationLikeManualHop$'`).
   - Expected rotation delay: ~18s typical (10s `warp-pool` drain + registration/probe); proxy may return 502 while tunnel is re-registering.
   - `warp-state/inst-0.json` holds registration state; inspect only if necessary and never copy credentials into logs/handoff/commits.
 - Existing reusable test helpers are in `internal/proxy/server_test.go`; follow their style for real loopback/HTTP/TLS tests.

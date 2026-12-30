@@ -359,6 +359,53 @@ func TestRunDaemonFailsWhenWatcherHasNoUsableSource(t *testing.T) {
 	require.Equal(t, 1, fake.closed())
 }
 
+func TestRunDaemonRegistersHopSignalsBeforePublishingPIDFile(t *testing.T) {
+	runtimeDir := setRuntimeDir(t)
+	addr := freeAddr(t)
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+
+	cfg := config.Defaults()
+	cfg.Proxy.ListenAddr = addr
+	cfg.Proxy.DrainTimeout = 2 * time.Second
+	cfg.OpenCode.LogPath = logPath
+	cfg.OpenCode.DBPath = filepath.Join(t.TempDir(), "missing.db")
+	cfg.Control.SocketPath = testControlSocketPath(t)
+	cfg.Rotator.MinInterval = 0
+
+	fake := newFakeWarpManager()
+	fake.setCurrent(warp.TunnelInfo{ID: "raw#0", IP: "203.0.113.10", Healthy: true})
+
+	pidPath := filepath.Join(runtimeDir, pidFileName)
+	var pidExistedAtRegistration atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- runDaemonWithSignals(ctx, &cfg, proxy.Options{}, discardLogger(), func(*config.Config) (tunnelManager, error) {
+			return fake, nil
+		}, func() (<-chan os.Signal, func()) {
+			_, err := os.Stat(pidPath)
+			pidExistedAtRegistration.Store(err == nil)
+			return make(chan os.Signal, 1), func() {}
+		})
+	}()
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(pidPath)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond, "pid file was not published")
+	require.False(t, pidExistedAtRegistration.Load(), "hop signal handler must be registered before the pid file exposes the daemon pid; otherwise an early kill -HUP terminates the daemon")
+
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runDaemon did not stop after context cancellation")
+	}
+}
+
 func TestRunDaemonServesControlStatusAndHop(t *testing.T) {
 	setRuntimeDir(t)
 	addr := freeAddr(t)

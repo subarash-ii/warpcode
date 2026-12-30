@@ -175,15 +175,8 @@ func runDaemonWithSignals(ctx context.Context, cfg *config.Config, proxyOpts pro
 		return err
 	}
 
-	pidPath := pidFilePath()
-	if err := writePIDFile(pidPath); err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("write pid file: %w", err)
-	}
-	defer removePIDFile(pidPath)
-
-	logger.Info("proxy listening", "addr", ln.Addr().String())
-
+	// Register SIGHUP handling before publishing the pid file so a script
+	// that reads the pid immediately can never hit the default SIGHUP action.
 	signals, stopSignals := hopSignals()
 	defer stopSignals()
 	hopCtx, cancelHop := context.WithCancel(ctx)
@@ -196,6 +189,15 @@ func runDaemonWithSignals(ctx context.Context, cfg *config.Config, proxyOpts pro
 		cancelHop()
 		<-hopDone
 	}()
+
+	pidPath := pidFilePath()
+	if err := writePIDFile(pidPath); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("write pid file: %w", err)
+	}
+	defer removePIDFile(pidPath)
+
+	logger.Info("proxy listening", "addr", ln.Addr().String())
 
 	if err := srv.Serve(ctx, ln); err != nil {
 		logger.Error("proxy stopped with error", "err", err)
