@@ -33,3 +33,10 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Local tooling / generated artifacts
+.serena/
+graphify-out/
+
+# WARP tunnel state (contains registration credentials)
+warp-state/
