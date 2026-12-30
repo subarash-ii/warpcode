@@ -10,8 +10,20 @@ Guidance for AI agents working in this repository.
 
 - `ARCHITECTURE.md` — component boundaries, interface contracts (§6), configuration (§8), failure handling (§9). **Must not deviate from §6 without updating the document in the same commit.**
 - `PLAN.md` — milestones M0–M6 and tasks in strict order. Do not mark a task done without an automated test or documented manual check satisfying its acceptance criteria.
+- `HANDOFF.md` — current objective, verified state, live-check notes, and next steps. Read it before starting a task.
 
-Current status: M0 (T0.1–T0.3), M1 (T1.1 `internal/proxy`, T1.2 `warpcode run`, T1.3 `warpcode doctor`), M2 (T2.1 `internal/warp`, T2.2 inject `warp.Manager` into proxy, T2.3 `hop` command + `SIGHUP` handling), T3.1 log tail watcher (`internal/quota`, `internal/opencode/watcher_log.go`), T3.2 DB poll watcher (`internal/opencode/watcher_db.go`), T3.3 composite watcher (`internal/opencode/watcher.go`), T4.1 rotator state machine (`internal/rotator/rotator.go`), and T4.2 IPv6-first egress identity (`internal/warp/dial.go`), and T4.3 verified rotation with retry (`internal/rotator/verify.go`), T4.4 watcher → rotator wiring plus verified manual `hop`/SIGHUP (`cmd/warpcode/run.go`, `cmd/warpcode/hop.go`), T5.1 control server/client (`internal/control/`, wired into `warpcode run`), T5.2 socket-based `hop`/`status` with exit codes 2/3 (`cmd/warpcode/hop.go`, `status.go`, `exit.go`), and T5.3 SIGHUP compatibility (`cmd/warpcode/run.go`, Unix SIGHUP integration test, live WSL `kill -HUP` check) are done. M4 and M5 complete. Next task: T6.1 failure injection suite.
+Current status and next task: see `HANDOFF.md`.
+
+## Efficient exploration
+
+- Start from the relevant package or a symbol search; do not dump or read the whole repository for a localized task.
+- Prefer `rg` for text search and targeted file reads over broad directory listings.
+- Use Serena for symbol navigation/references when available; use Graphify when `graphify-out/graph.json` exists (`graphify query`, `def`, `callers`, `outline`). Do not invoke them when a simple search suffices.
+- Reuse findings from the current session; avoid rereading unchanged files or repeating searches that already gave enough context.
+- Exclude generated/local artifacts (`bin/`, `graphify-out/`, `.serena/`) unless the task concerns them.
+- Keep command output filtered and investigation summaries concise; do not paste large file contents into reports.
+- Make minimal, localized changes; inspect callers and shared contracts before modifying interfaces.
+- Never trade correctness, invariants, or test coverage for token savings.
 
 ## Layout
 
