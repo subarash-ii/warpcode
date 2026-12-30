@@ -66,29 +66,34 @@ type Controller interface {
 }
 
 // Options configures a Rotator. Manager, MaxPerHour, and Backoff are
-// required. Now, Sleep, and Logger default to wall-clock time, a
-// context-aware timer sleep, and slog.Default().
+// required. When VerifyEgress is true, VerifyURL is required. Now, Sleep,
+// and Logger default to wall-clock time, a context-aware timer sleep, and
+// slog.Default().
 type Options struct {
-	Manager     warp.Manager
-	MinInterval time.Duration
-	MaxPerHour  int
-	Backoff     []time.Duration
-	Now         func() time.Time
-	Sleep       func(ctx context.Context, d time.Duration) error
-	Logger      *slog.Logger
+	Manager      warp.Manager
+	MinInterval  time.Duration
+	MaxPerHour   int
+	Backoff      []time.Duration
+	VerifyEgress bool
+	VerifyURL    string
+	Now          func() time.Time
+	Sleep        func(ctx context.Context, d time.Duration) error
+	Logger       *slog.Logger
 }
 
 // Rotator is the single-owner rotation state machine. It serializes
 // concurrent Trigger calls and enforces cooldown, hourly cap, and drain
 // retry backoff safety rails.
 type Rotator struct {
-	manager     warp.Manager
-	minInterval time.Duration
-	maxPerHour  int
-	backoff     []time.Duration
-	now         func() time.Time
-	sleep       func(ctx context.Context, d time.Duration) error
-	logger      *slog.Logger
+	manager      warp.Manager
+	minInterval  time.Duration
+	maxPerHour   int
+	backoff      []time.Duration
+	verifyEgress bool
+	verifyURL    string
+	now          func() time.Time
+	sleep        func(ctx context.Context, d time.Duration) error
+	logger       *slog.Logger
 
 	// sem serializes Trigger calls. Internal mutable state below is only
 	// accessed by the goroutine holding the token.
@@ -118,6 +123,9 @@ func New(opts Options) (*Rotator, error) {
 	if len(opts.Backoff) == 0 {
 		return nil, errors.New("rotator: Backoff must not be empty")
 	}
+	if opts.VerifyEgress && opts.VerifyURL == "" {
+		return nil, errors.New("rotator: VerifyURL is required when VerifyEgress is enabled")
+	}
 	backoff := make([]time.Duration, len(opts.Backoff))
 	for i, d := range opts.Backoff {
 		if d <= 0 {
@@ -140,15 +148,17 @@ func New(opts Options) (*Rotator, error) {
 	}
 
 	r := &Rotator{
-		manager:     opts.Manager,
-		minInterval: opts.MinInterval,
-		maxPerHour:  opts.MaxPerHour,
-		backoff:     backoff,
-		now:         now,
-		sleep:       sleep,
-		logger:      logger,
-		sem:         make(chan struct{}, 1),
-		state:       StateIdle,
+		manager:      opts.Manager,
+		minInterval:  opts.MinInterval,
+		maxPerHour:   opts.MaxPerHour,
+		backoff:      backoff,
+		verifyEgress: opts.VerifyEgress,
+		verifyURL:    opts.VerifyURL,
+		now:          now,
+		sleep:        sleep,
+		logger:       logger,
+		sem:          make(chan struct{}, 1),
+		state:        StateIdle,
 	}
 	r.storeStats()
 	return r, nil
@@ -228,6 +238,7 @@ func (r *Rotator) Trigger(ctx context.Context, reason quota.Reason) (Result, err
 	}
 
 	old := r.manager.Current()
+	oldIP := normalizeIdentity(old.IP)
 	start := r.now()
 	previousState := r.state
 	r.state = StateDraining
@@ -235,6 +246,7 @@ func (r *Rotator) Trigger(ctx context.Context, reason quota.Reason) (Result, err
 
 	maxAttempts := len(r.backoff)
 	var lastErr error
+	lastObserved := oldIP
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			r.state = previousState
@@ -267,33 +279,85 @@ func (r *Rotator) Trigger(ctx context.Context, reason quota.Reason) (Result, err
 		}
 
 		newInfo := r.manager.Current()
+		observed := normalizeIdentity(newInfo.IP)
+		verified := oldIP != "" && observed != "" && oldIP != observed
+		if r.verifyEgress {
+			identity, err := r.fetchIdentity(ctx)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				r.state = previousState
+				r.storeStats()
+				return Result{}, ctxErr
+			}
+			if err != nil {
+				verified = false
+			} else {
+				observed = identity
+				verified = oldIP != "" && identity != "" && oldIP != identity
+			}
+		}
+		if observed != "" {
+			lastObserved = observed
+		}
+
 		result := Result{
 			OldTunnelID: old.ID,
 			NewTunnelID: newInfo.ID,
-			OldIP:       old.IP,
-			NewIP:       newInfo.IP,
-			Verified:    old.IP != "" && newInfo.IP != "" && old.IP != newInfo.IP,
+			OldIP:       oldIP,
+			NewIP:       lastObserved,
+			Verified:    verified,
 			Duration:    r.now().Sub(start),
 		}
 
-		finished := r.now()
-		r.total++
-		r.lastRotation = finished
-		r.rotations = append(r.rotations, finished)
-		r.state = StateActive
-		r.storeStats()
-		r.logger.Info("rotation",
-			"event", "rotation",
-			"reason", string(reason),
-			"old_ip", result.OldIP,
-			"new_ip", result.NewIP,
-			"duration_ms", result.Duration.Milliseconds(),
-			"verified", result.Verified,
-		)
-		return result, nil
+		if r.verifyEgress && !verified {
+			if attempt < maxAttempts {
+				if sleepErr := r.sleep(ctx, r.backoff[attempt-1]); sleepErr != nil {
+					r.state = previousState
+					r.storeStats()
+					return Result{}, sleepErr
+				}
+				continue
+			}
+			return r.completeRotation(reason, result), nil
+		}
+		return r.completeRotation(reason, result), nil
 	}
 
 	return Result{}, fmt.Errorf("drain failed: %w", lastErr)
+}
+
+func (r *Rotator) completeRotation(reason quota.Reason, result Result) Result {
+	finished := r.now()
+	r.total++
+	r.lastRotation = finished
+	r.rotations = append(r.rotations, finished)
+	r.state = StateActive
+	r.storeStats()
+	r.logger.Info("rotation",
+		"event", "rotation",
+		"reason", string(reason),
+		"old_ip", result.OldIP,
+		"new_ip", result.NewIP,
+		"duration_ms", result.Duration.Milliseconds(),
+		"verified", result.Verified,
+	)
+	if r.verifyEgress {
+		if result.Verified {
+			r.logger.Info("rotation verified",
+				"event", "rotation_verified",
+				"reason", string(reason),
+				"old_ip", result.OldIP,
+				"new_ip", result.NewIP,
+			)
+		} else {
+			r.logger.Warn("rotation egress identity unchanged",
+				"event", "rotation_ip_unchanged",
+				"reason", string(reason),
+				"old_ip", result.OldIP,
+				"new_ip", result.NewIP,
+			)
+		}
+	}
+	return result
 }
 
 func (r *Rotator) logRefused(cause string) {

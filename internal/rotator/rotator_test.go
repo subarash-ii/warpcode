@@ -47,6 +47,7 @@ type fakeManager struct {
 	drainIP  []string
 	calls    int
 	onDrain  func(ctx context.Context, id string)
+	dialFn   func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func newFakeManager() *fakeManager {
@@ -60,7 +61,13 @@ func newFakeManager() *fakeManager {
 	}
 }
 
-func (f *fakeManager) DialContext(context.Context, string, string) (net.Conn, error) {
+func (f *fakeManager) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	f.mu.Lock()
+	fn := f.dialFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, network, addr)
+	}
 	return nil, errors.New("not used")
 }
 

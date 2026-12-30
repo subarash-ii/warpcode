@@ -18,30 +18,30 @@ High-level architecture (planned/full): OpenCode → local forward proxy (`inter
 
 ## 2. Current Objective
 
-The next task in strict `PLAN.md` order is **T4.3 Verified rotation with retry** in `internal/rotator/verify.go` (new), `verify_test.go` (new), `rotator.go` (modify), `rotator_test.go` (modify).
+The next task in strict `PLAN.md` order is **T4.4 Wire watcher → rotator** in `cmd/warpcode/run.go` and `cmd/warpcode/hop.go`.
 
-Expected outcome for T4.3:
+Expected outcome for T4.4:
 
-- After each `Drain`, GET `verify_url` through `warp.Manager.DialContext`, parse `ip=`/`warp=`, reject missing `ip=` and explicit `warp=off`, normalize IPv6 to masked `/64` (IPv4 unchanged), populate `Result.OldIP`/`NewIP` with normalized identities and `Result.Verified` iff both non-empty and different.
-- If verification returns same/empty/invalid identity, retry the full `Drain` + verify cycle within the existing 3-attempt `rotator.backoff` budget. After three unsuccessful verified attempts, log `ROTATION_IP_UNCHANGED` warning and return `Result{Verified: false}` with last observed identity while state remains `Active`. Drain errors retain retry → `Failed`.
-- Configuration fields available for wiring: `warp.verify_egress`, `warp.verify_url`; rotator `Options` will need verify URL/egress toggle and an HTTP client/dialer path through `warp.Manager.DialContext`.
+- `warpcode run` creates `rotator.Rotator` from config (`warp.verify_egress`, `warp.verify_url`, rotator rails), starts the OpenCode watcher (`internal/opencode`) and a rotator goroutine consuming quota signals via `Controller.Trigger(ctx, signal.Reason)`.
+- Manual `hop`/SIGHUP calls `Controller.Trigger(ctx, quota.ReasonManual)` instead of `Manager.Drain` directly, so manual rotations get verification/retry and the single-owner invariant holds.
+- Integration test: append `FreeUsageLimitError` to a fixture log and observe the egress identity change; manual hop while watcher is idle exercises the same verified Drain + retry path.
 
 Recently completed:
 
+- **T4.3** `internal/rotator/verify.go` + `verify_test.go`, `rotator.go`, `rotator_test.go`: `Options` gains `VerifyEgress`/`VerifyURL` (URL required when enabled). After each `Drain`, GET `verify_url` through `warp.Manager.DialContext` (10s per-fetch timeout), parse `ip=`/`warp=`, reject missing `ip=`, explicit `warp=off`, non-2xx and invalid IPs; normalize IPv6 to masked `/64`, keep IPv4 full. Same/invalid/failed verification retries the full Drain+verify cycle within the existing 3-attempt backoff budget (`2s`, `8s` waits); after exhaustion returns `Result{Verified:false}` with last observed identity, state stays `Active`, logs `rotation_ip_unchanged` warning; verified rotations log `rotation` plus `rotation_verified`. Drain failures still go through 3-attempt backoff → `Failed`. When verification is disabled, behavior falls back to `Current().IP` comparison.
 - **T4.2** `internal/warp/dial.go` + tests, `pool.go`, `pool_test.go`, config default: `Pool.DialContext` now resolves hostnames to AAAA via a tunnel `net.Resolver` (pure Go, `PreferGo`, custom `Dial` that dials TCP `1.1.1.1:53` via `backend.DialContext`), dials resolved IPv6 literals first (trying all returned addresses), and falls back to the original `host:port` on no AAAA/resolver error/all-IPv6-dial failure. Literal IPv4/IPv6 targets bypass resolution. `egressIP`/`Current().IP` prefer IPv6 and normalize to masked `/64` (`netip.Addr.Prefix(64)`), falling back to full IPv4; `Current().IP` normalizes raw backend IP strings too. `warp.verify_url` and `config.Defaults()` now default to `https://[2606:4700:4700::1111]/cdn-cgi/trace`. Live WSL check passed: `curl -x http://127.0.0.1:41987 https://cloudflare.com/cdn-cgi/trace` returned IPv6 `ip=2a09:bac5:592b:52d::84:5a`, `warp=on`.
 - **T4.1** `internal/rotator/rotator.go` + tests: frozen `Controller` (`Trigger`, `Stats`), `Result`/`Stats`/`State`/errors per `ARCHITECTURE.md §6.4`; `Options` injects `warp.Manager`, clock, sleep, logger; cooldown (`ErrRateLimited`), rolling hourly cap (`ErrHourlyCap`), drain retry with `2s→8s` waits across 3 attempts, `Failures` per failed drain, terminal `Failed` state with `ErrFailed`; `Stats` published via `atomic.Pointer[Stats]`; `Trigger` serialized via a 1-slot channel token (no mutex); logs `rotation`, `rotation_refused`, `rotation_failed`. `Verified` currently compares non-empty `Current().IP` before/after only; trace-based verification is still T4.3.
 - **T3.1** `internal/quota` types and `internal/opencode/watcher_log.go` + tests (commit `3dfd28f`), using `nxadm/tail`. On Windows the log tail uses polling because fsnotify cannot watch a single file path there.
 - **T3.2** `internal/opencode/watcher_db.go` + tests: read-only `modernc.org/sqlite` polling of v2 `session_message` / v1 `message` rows matching `provider.free-limit` or JSON `status = 'error' AND code = 'quota'`; `SQLITE_BUSY` skips the poll cycle with a debug log; distinct rows emit once while continuously present and may re-emit after disappearing longer than `dedup_window`.
 - **T3.3** `internal/opencode/watcher.go` + tests: frozen `Watcher` interface, `NewWatcher(WatcherOptions)` composing `LogWatcher` and `DBWatcher`; merges both channels, treats missing/unconfigured source as unavailable with one warning and runs on the other, returns a clear `no usable source` error when neither is usable.
 
-Planned openhop-parity requirements in M4 still not implemented:
+Planned openhop-parity requirement in M4 still not implemented:
 
-- **T4.3 Verified rotation with retry** (details above).
-- **T4.4 Wire watcher → rotator**: watcher signals and manual `hop`/SIGHUP call `Controller.Trigger` (not `Manager.Drain` directly).
+- **T4.4 Wire watcher → rotator** (details above).
 
 ## 3. Current Project State
 
-Verified repository state: branch `dev`. `HANDOFF.md` is tracked and updated/committed as part of completed tasks. Latest task commits: `3dfd28f` (T3.1), T3.2, T3.3, `048e2a3` (T4.1), and T4.2 (current commit).
+Verified repository state: branch `dev`. `HANDOFF.md` is tracked and updated/committed as part of completed tasks. Latest task commits: `3dfd28f` (T3.1), T3.2, T3.3, `048e2a3` (T4.1), `e85f5e1` (T4.2), and T4.3 (current commit).
 
 Implemented and tested:
 
@@ -51,7 +51,7 @@ Implemented and tested:
 - `internal/opencode`: `LogWatcher` (tail, line dedup, rotation handling, Windows polling), `DBWatcher` (read-only SQLite polling, v1/v2 message tables, `SQLITE_BUSY` debug skip, per-row dedup), and composite `CompositeWatcher` implementing frozen `Watcher` via `NewWatcher(WatcherOptions)` (merged channel, warn-once on one unavailable source, clear error when neither is usable).
 - `internal/proxy`: loopback HTTP forward proxy with plain HTTP via `http.Transport.RoundTrip`, opaque HTTPS via `CONNECT` + `Hijack`, tunnel draining/force-close shutdown.
 - `internal/warp`: frozen `warp.Manager` interface (`manager.go`) and `Pool` backed by `mzzsfy/warp-pool` (`pool.go`).
-- `internal/rotator`: frozen `Controller` interface and `Rotator` state machine (`rotator.go`) with injectable manager/clock/sleep/logger, cooldown, rolling hourly cap, drain retry backoff, `Failed` state, atomic stats snapshot, and structured rotation logs.
+- `internal/rotator`: frozen `Controller` interface and `Rotator` state machine (`rotator.go`, `verify.go`) with injectable manager/clock/sleep/logger, cooldown, rolling hourly cap, drain+verify retry backoff, `Failed` state, atomic stats snapshot, trace-based identity verification, and structured rotation logs.
 - `cmd/warpcode`: root CLI with `run`, `hop`, `doctor`, `version`; no `status` command yet.
 - `warpcode run`: creates `warp.Manager` before listening, injects `manager.DialContext` into proxy, writes atomic PID file, watches Unix `SIGHUP`, calls `handleHop` → `Current()` then `Drain(ctx, info.ID)`, closes manager on shutdown.
 - `warpcode hop`: reads PID file (`$XDG_RUNTIME_DIR/warpcode.pid`, fallback `os.TempDir()/warpcode.pid`) and sends `SIGHUP` on Unix; Windows returns `hop via SIGHUP is not supported on Windows`.
@@ -64,7 +64,7 @@ Runtime behavior available now:
 - `warpcode hop` on Linux/WSL triggers a `Drain`; log line is `event=rotation reason=manual old_ip=... new_ip=... duration_ms=... verified=false`.
 - `warp.impl = "cloudflare-warp"` is accepted by config validation but `newWarpManager` returns `not supported yet`; only `warp-pool` works.
 
-Verified checks at latest commit (T4.2):
+Verified checks at latest commit (T4.3):
 
 - `go test -race -count=1 ./...` passed (all packages).
 - `go vet ./...` clean.
@@ -78,7 +78,7 @@ Not yet implemented:
 
 - `internal/rotator` is implemented but not yet wired into `warpcode run`; `internal/control` is still a placeholder `doc.go` only; `internal/opencode` watcher stack is complete but not yet wired into `warpcode run`.
 - No control socket, `status` command, or automatic quota rotation.
-- T4.3 trace-based verification/retry is not coded yet; rotator `Verified` still uses only `Current().IP` comparison.
+- T4.3 verification/retry is implemented in `internal/rotator` but not yet wired into `warpcode run`; manual `hop` still calls `Manager.Drain` directly without verification.
 - `doctor` egress check remains direct (`http.Client` without WARP/proxy); it now targets the IPv6-literal trace URL by default but still does not prove WARP egress or print the observed IP.
 - `doctor` egress check is direct (`http.Client` without WARP/proxy); it does not print the observed egress IP or check WARP ranges. This does not yet satisfy the `T2.1` acceptance line about doctor showing a Cloudflare WARP egress IP.
 
@@ -86,7 +86,8 @@ Not yet implemented:
 
 Commits on `dev` (most recent first):
 
-- T4.2 feat(warp): implement IPv6-first dialing and egress identity (current commit)
+- T4.3 feat(rotator): implement verified rotation with retry (current commit)
+- `e85f5e1` feat(warp): implement IPv6-first dialing and egress identity (T4.2)
 - `048e2a3` feat(rotator): implement rotation state machine (T4.1)
 - `6d30704` feat(opencode): implement composite watcher (T3.3)
 - `57bfd5f` feat(opencode): implement DB poll watcher (T3.2)
@@ -107,8 +108,8 @@ Commits on `dev` (most recent first):
 
 Milestone/task status:
 
-- Completed: M0 (T0.1–T0.3), M1 (T1.1–T1.3), M2 (T2.1–T2.3), endpoint rotation fix, docs update for openhop parity, T3.1 log tail watcher, T3.2 DB poll watcher, T3.3 composite watcher (M3 complete), T4.1 rotator state machine, T4.2 IPv6-first egress identity.
-- Not started: T4.3–T4.4, M5 (T5.1–T5.3), M6 (T6.1–T6.3).
+- Completed: M0 (T0.1–T0.3), M1 (T1.1–T1.3), M2 (T2.1–T2.2), endpoint rotation fix, docs update for openhop parity, T3.1 log tail watcher, T3.2 DB poll watcher, T3.3 composite watcher (M3 complete), T4.1 rotator state machine, T4.2 IPv6-first egress identity, T4.3 verified rotation with retry.
+- Not started: T4.4, M5 (T5.1–T5.3), M6 (T6.1–T6.3).
 
 Key implementation details:
 
@@ -121,7 +122,7 @@ Key implementation details:
 - `internal/warp/dial.go`: `ipResolver` interface (satisfied by `*net.Resolver`), `newTunnelResolver` using `PreferGo` + custom `Dial` to TCP `1.1.1.1:53` through `backend.DialContext`, and `dialIPv6First` implementing split-hostport/literal bypass/AAAA/IPv6-dials/fallback. `Pool.resolver` is injectable for tests.
 - `internal/config/config.go`: defaults include `warp.impl=warp-pool`, `pool_size=1`, `verify_egress=true`, `verify_url=https://[2606:4700:4700::1111]/cdn-cgi/trace`, `proxy.listen_addr=127.0.0.1:41987`, `proxy.drain_timeout=30s`, watcher `dedup_window=60s`, rotator `min_interval=10m`, `max_per_hour=6`, `backoff=[2s,8s,32s]`.
 - `internal/proxy/server.go`: injected `DialContextFunc`; non-loopback rejection unless allowed; default dialer is direct `net.Dialer` for M1 tests, replaced by `manager.DialContext` in `run.go`; plain HTTP strips hop-by-hop headers and tracks 429 observation as future work; CONNECT tunnels are opaque; shutdown waits then force-closes active tunnels.
-- `internal/rotator/rotator.go`: `New(Options) (*Rotator, error)` validates required manager, `MaxPerHour >= 1`, non-negative `MinInterval`, positive non-empty `Backoff`. `Trigger` acquires a 1-slot channel token (serializes concurrent triggers; returns `ctx.Err()` if canceled while waiting), checks `Failed` → cooldown → rolling 1h cap, then retries `Manager.Drain` up to `len(Backoff)` attempts with `Backoff[attempt-1]` sleep after failures 1..n-1 (default: 3 attempts, waits 2s and 8s); third failure sets `Failed`. `Failures` counts each failed Drain attempt; `RotationsTotal`/`RotationsLastHour`/`LastRotationAt` update on successful Drain. `Result.Verified` is currently the §6.4 comparison of non-empty `Current().IP` values; `Result.Duration` uses the injected clock. Logs: `rotation` (reason, old_ip, new_ip, duration_ms, verified), `rotation_refused` (cause `cooldown`/`hourly_cap`/`failed`), `rotation_failed` per failed attempt. If backoff sleep is canceled, state reverts to its previous value and the context error is returned.
+- `internal/rotator/rotator.go` + `verify.go`: `New(Options) (*Rotator, error)` validates required manager, `MaxPerHour >= 1`, non-negative `MinInterval`, positive non-empty `Backoff`, and `VerifyURL` when `VerifyEgress` is enabled. `Trigger` acquires a 1-slot channel token, checks `Failed` → cooldown → rolling 1h cap, then runs up to `len(Backoff)` Drain+verify attempts with `Backoff[attempt-1]` sleep between attempts (default 3 attempts, 2s/8s waits). Trace fetch goes through `Manager.DialContext`, parses `ip=`/`warp=`, rejects missing `ip=`, `warp=off`, non-2xx, invalid IP; IPv6 normalized to `/64`, IPv4 kept full. Unverified attempts retry; after exhaustion returns `Result{Verified:false}` with last observed identity, state `Active`, logs `rotation_ip_unchanged` warning. Drain failures count in `Failures` and set `Failed` after exhaustion. Logs: `rotation`, `rotation_verified`/`rotation_ip_unchanged` when verification enabled, `rotation_refused`, `rotation_failed`.
 - `Makefile`: `bin/warpcode$(shell go env GOEXE)`; targets `build`, `test` (`go test -race ./...`), `lint` (`golangci-lint run ./...`).
 
 ## 5. Technical Context
@@ -136,7 +137,7 @@ Key implementation details:
   - `internal/warp/` — `Manager` + `warp-pool` implementation, IPv6-first `dial.go` resolver/dialer.
   - `internal/quota/` — frozen signal types.
   - `internal/opencode/` — `LogWatcher`, `DBWatcher`, and `CompositeWatcher`/`Watcher` implemented (M3 complete).
-  - `internal/rotator/` — `Controller` + `Rotator` state machine implemented and tested.
+  - `internal/rotator/` — `Controller` + `Rotator` state machine with trace verification/retry implemented and tested.
   - `internal/control/` — placeholder only.
 - `warp-pool` behavior relevant to this project:
   - Userspace WARP via `amz`; no system WARP/`warp-cli`/TUN required.
@@ -160,7 +161,7 @@ Key implementation details:
 - Only `internal/rotator` should call `Manager.Drain` long-term; the current T2.3 daemon signal handler in `cmd/warpcode` calls it directly as a temporary M2 mechanism per `PLAN.md` (T4.4 will route manual hop through `Controller.Trigger`).
 - `warpcode hop` in M2 is Unix `SIGHUP` + PID file; Windows returns an explicit unsupported error because SIGHUP does not exist there.
 - Endpoint list is pinned to two accessible WARP endpoints so replay rotates ingress instead of reusing one NAT path.
-- `WARPCODE` logs use structured `slog`; rotation events use `event=rotation` with `reason`, `old_ip`, `new_ip`, `duration_ms`, `verified`; `verified` is currently always `false` in signal-based manual hop because T4.3 verification is not implemented.
+- `WARPCODE` logs use structured `slog`; rotation events use `event=rotation` with `reason`, `old_ip`, `new_ip`, `duration_ms`, `verified`; verified rotator runs also log `rotation_verified`, and exhausted unverified runs log `rotation_ip_unchanged` (WARN). Until T4.4, signal-based manual hop still logs `verified=false` directly.
 - Recent plan decision for openhop parity: quota-relevant identity is WARP IPv6 `/64` when available (IPv4 fallback); force IPv6-first for dual-stack destinations; verification must happen through the same pool `DialContext`, reject `warp=off`/missing `ip=`, normalize `/64`, and retry Drain within the existing 3-attempt backoff budget before reporting unverified.
 - `doctor` is currently direct-egress only; treat its result as reachability preflight, not WARP egress proof, until T4.2/T4.3 wiring is done.
 
@@ -168,10 +169,9 @@ Key implementation details:
 
 Confirmed limitations/gaps of current code:
 
-- Rotator state machine exists but is not yet wired into the daemon; the composite watcher is not yet wired either, so there is no quota-triggered rotation yet.
+- Rotator (including verification/retry) exists but is not yet wired into the daemon; the composite watcher is not yet wired either, so there is no quota-triggered rotation yet.
 - `internal/control` is still a placeholder.
-- Rotator verification is only the preliminary `Current().IP` before/after comparison; trace-based verification/retry (`verify_url`, `ip=`/`warp=`, `/64` normalization) is not implemented until T4.3.
-- Manual `hop` does not verify the new egress identity and does not retry if unchanged; `handleHop` logs `verified=false` unconditionally.
+- Manual `hop` does not verify the new egress identity and does not retry if unchanged; `handleHop` logs `verified=false` unconditionally until T4.4 routes it through `Controller.Trigger`.
 - `doctor` checks direct egress with `net/http` without the WARP manager and does not display an egress IP or validate Cloudflare ranges; this is a gap against T2.1 acceptance wording.
 - `status` command and control socket are not implemented (`internal/control` is placeholder).
 - `warp.impl = "cloudflare-warp"` is validated by config but unsupported by `run` (`not supported yet`).
@@ -198,25 +198,25 @@ Completed:
 - **T3.2** DB poll watcher (`internal/opencode/watcher_db.go`, tests).
 - **T3.3** Composite watcher (`internal/opencode/watcher.go`, tests) — `6d30704`.
 - **T4.1** Rotator state machine (`internal/rotator/rotator.go`, tests) — `048e2a3`.
-- **T4.2** IPv6-first egress identity (`internal/warp/dial.go`, `pool.go`, tests; config `verify_url` default update) — current commit.
+- **T4.2** IPv6-first egress identity (`internal/warp/dial.go`, `pool.go`, tests; config `verify_url` default update) — `e85f5e1`.
+- **T4.3** Verified rotation with retry (`internal/rotator/verify.go`, `verify_test.go`, `rotator.go`, `rotator_test.go`) — current commit.
 
 Not started (in order):
 
-- **T4.3** Verified rotation with retry (`internal/rotator/verify.go`, `verify_test.go`, `rotator.go`, `rotator_test.go`).
 - **T4.4** Wire watcher + manual hop through `Controller.Trigger` (`cmd/warpcode/run.go`, `hop.go`).
 - **M5**: T5.1 control server, T5.2 socket-based `hop`/`status`, T5.3 SIGHUP compatibility.
 - **M6**: T6.1 failure injection suite, T6.2 docs, T6.3 release automation.
 
 ## 9. Next Steps
 
-1. Start **T4.3** with TDD in `internal/rotator`:
-   - Add `verify.go` with GET `verify_url` through `warp.Manager.DialContext`, parse `ip=`/`warp=`, reject missing `ip=`/`warp=off`, normalize IPv6 to `/64`, IPv4 unchanged. Note `warp.normalizeEgress` is unexported; either export a shared helper or implement normalization in rotator with `net/netip`.
-   - Extend `rotator.Options`/logic to carry verify URL/toggle and perform Drain+verify retries within the existing 3-attempt backoff budget; after 3 unverified attempts return `Result{Verified:false}` with last observed identity, state `Active`, and log `ROTATION_IP_UNCHANGED`.
-   - Tests cover IPv6 `/64` diff verified, unchanged first two then different third (3 Drains), unchanged all three (`Verified:false`, state `Active`), `warp=off`/missing `ip=` retried, and IPv4-only comparison.
+1. Start **T4.4** with TDD in `cmd/warpcode`:
+   - Build `rotator.Rotator` from `cfg.Warp.VerifyEgress`, `cfg.Warp.VerifyURL`, `cfg.Rotator`; create the OpenCode watcher (auto-detecting paths when empty) and run a goroutine calling `Controller.Trigger` for each quota signal.
+   - Route manual SIGHUP/hop through `Controller.Trigger(quota.ReasonManual)`; only rotator calls `Manager.Drain`.
+   - Add integration test with fixture log: append `FreeUsageLimitError`, observe verified identity change; verify manual hop while watcher idle uses the same verified Drain+retry path.
 2. Run verification after each task:
    - `go test -race ./...` (with MSYS2 gcc PATH on Windows), `go vet ./...`, `gofmt -l .`, `golangci-lint run ./...`, `go build ./...`.
    - Commit on `dev`, update `AGENTS.md`/`HANDOFF.md`, and include `HANDOFF.md` in the commit.
-3. Continue M4 in order T4.3 → T4.4; live-check in WSL as documented in §10 when needed.
+3. After T4.4, move to M5 in order T5.1 → T5.3; live-check in WSL as documented in §10 when needed.
 4. When implementing T4.2/T4.3, update `warp.TunnelInfo.IP`/`Result` comments/behavior as described in `ARCHITECTURE.md §5.4`, `§5.6`, `§6.2`, `§6.4`, `§8`, `§9`; preserve frozen method signatures.
 
 ## 10. Additional Technical Notes
