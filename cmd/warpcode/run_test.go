@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,7 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +24,23 @@ import (
 	"github.com/subarash-ii/warpcode/internal/proxy"
 	"github.com/subarash-ii/warpcode/internal/warp"
 )
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 type fakeWarpManager struct {
 	mu         sync.Mutex
@@ -115,7 +137,9 @@ func TestRunCommandRoutesProxyThroughManagerAndClosesIt(t *testing.T) {
 
 	fake := newFakeWarpManager()
 	addr := freeAddr(t)
-	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\ndrain_timeout = \"2s\"\n")
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\ndrain_timeout = \"2s\"\n[opencode]\nlog_path = \""+filepath.ToSlash(logPath)+"\"\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -191,9 +215,13 @@ func TestRunDaemonClosesManagerOnListenError(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = occupied.Close() })
 
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+
 	cfg := config.Defaults()
 	cfg.Proxy.ListenAddr = occupied.Addr().String()
 	cfg.Proxy.DrainTimeout = time.Second
+	cfg.OpenCode.LogPath = logPath
 
 	fake := newFakeWarpManager()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -202,6 +230,123 @@ func TestRunDaemonClosesManagerOnListenError(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "listen")
+	require.Equal(t, 1, fake.closed())
+}
+
+func TestWatcherSignalTriggersVerifiedRotationAndManualHopRetries(t *testing.T) {
+	setRuntimeDir(t)
+	addr := freeAddr(t)
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+
+	fake := newFakeWarpManager()
+	fake.setCurrent(warp.TunnelInfo{ID: "raw#0", IP: "2a09:bac5:592c:52d::84:85", Healthy: true})
+	var drains atomic.Int32
+	fake.drainFn = func(_ context.Context, _ string) error {
+		switch drains.Add(1) {
+		case 1:
+			fake.setCurrent(warp.TunnelInfo{ID: "raw#1", IP: "2a09:bac1:7500:28::84:a1", Healthy: true})
+		case 2:
+			// Manual hop first reuses the same identity to exercise retry.
+			fake.setCurrent(warp.TunnelInfo{ID: "raw#2", IP: "2a09:bac1:7500:28::84:a1", Healthy: true})
+		default:
+			fake.setCurrent(warp.TunnelInfo{ID: "raw#3", IP: "2a09:bac9:1111:2222::1", Healthy: true})
+		}
+		return nil
+	}
+
+	trace := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ip="+fake.Current().IP+"\nwarp=on\n")
+	}))
+	t.Cleanup(trace.Close)
+
+	cfg := config.Defaults()
+	cfg.Proxy.ListenAddr = addr
+	cfg.Proxy.DrainTimeout = 2 * time.Second
+	cfg.Warp.VerifyEgress = true
+	cfg.Warp.VerifyURL = trace.URL
+	cfg.Rotator.MinInterval = 0
+	cfg.Rotator.MaxPerHour = 10
+	cfg.Rotator.Backoff = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
+	cfg.OpenCode.LogPath = logPath
+	cfg.OpenCode.DBPath = ""
+
+	var logs lockedBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	signals := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- runDaemonWithSignals(ctx, &cfg, proxy.Options{}, logger, func(*config.Config) (tunnelManager, error) {
+			return fake, nil
+		}, func() (<-chan os.Signal, func()) {
+			return signals, func() {}
+		})
+	}()
+
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, 5*time.Second, 20*time.Millisecond, "proxy did not start listening")
+
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.WriteString("FreeUsageLimitError\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	require.Eventually(t, func() bool {
+		return len(fake.drained()) == 1 && fake.Current().ID == "raw#1"
+	}, 5*time.Second, 20*time.Millisecond, "watcher quota signal did not trigger rotation")
+	require.Eventually(t, func() bool {
+		return strings.Contains(logs.String(), `"reason":"log_match"`) &&
+			strings.Contains(logs.String(), `"event":"rotation"`) &&
+			strings.Contains(logs.String(), `"verified":true`)
+	}, 2*time.Second, 20*time.Millisecond, "expected verified rotation log for watcher signal")
+	require.Contains(t, logs.String(), "2a09:bac5:592c:52d::/64")
+	require.Contains(t, logs.String(), "2a09:bac1:7500:28::/64")
+
+	signals <- os.Interrupt
+	require.Eventually(t, func() bool {
+		return len(fake.drained()) == 3 && fake.Current().ID == "raw#3"
+	}, 5*time.Second, 20*time.Millisecond, "manual hop did not retry until verified")
+	require.Eventually(t, func() bool {
+		return strings.Contains(logs.String(), `"reason":"manual"`) &&
+			strings.Contains(logs.String(), "2a09:bac9:1111:2222::/64")
+	}, 2*time.Second, 20*time.Millisecond, "expected verified manual rotation log")
+
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runDaemon did not stop after context cancellation")
+	}
+}
+
+func TestRunDaemonFailsWhenWatcherHasNoUsableSource(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = occupied.Close() })
+
+	cfg := config.Defaults()
+	cfg.Proxy.ListenAddr = occupied.Addr().String()
+	cfg.OpenCode.LogPath = filepath.Join(t.TempDir(), "missing.log")
+	cfg.OpenCode.DBPath = filepath.Join(t.TempDir(), "missing.db")
+
+	fake := newFakeWarpManager()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	err = runDaemon(context.Background(), &cfg, proxy.Options{}, logger, func(*config.Config) (tunnelManager, error) {
+		return fake, nil
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "watcher")
 	require.Equal(t, 1, fake.closed())
 }
 

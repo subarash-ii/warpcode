@@ -10,10 +10,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/subarash-ii/warpcode/internal/quota"
+	"github.com/subarash-ii/warpcode/internal/rotator"
 	"github.com/subarash-ii/warpcode/internal/warp"
 )
 
@@ -116,36 +117,24 @@ func newHopSignalChannel() (<-chan os.Signal, func()) {
 	return ch, func() { signal.Stop(ch) }
 }
 
-func runHopSignalLoop(ctx context.Context, signals <-chan os.Signal, manager warp.Manager, logger *slog.Logger) {
+func runHopSignalLoop(ctx context.Context, signals <-chan os.Signal, controller rotator.Controller, manager warp.Manager, logger *slog.Logger) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-signals:
-			handleHop(ctx, manager, logger)
+			handleHop(ctx, controller, manager, logger)
 		}
 	}
 }
 
-func handleHop(ctx context.Context, manager warp.Manager, logger *slog.Logger) {
+func handleHop(ctx context.Context, controller rotator.Controller, manager warp.Manager, logger *slog.Logger) {
 	info := manager.Current()
 	if info.ID == "" {
 		logger.Warn("hop requested without an active tunnel", "event", "rotation_failed", "cause", "no_tunnel")
 		return
 	}
-
-	start := time.Now()
-	if err := manager.Drain(ctx, info.ID); err != nil {
-		logger.Error("manual rotation failed", "event", "rotation_failed", "reason", "manual", "old_ip", info.IP, "err", err)
-		return
+	if _, err := controller.Trigger(ctx, quota.ReasonManual); err != nil && ctx.Err() == nil {
+		logger.Debug("manual rotation did not complete", "err", err)
 	}
-	next := manager.Current()
-	logger.Info("manual rotation complete",
-		"event", "rotation",
-		"reason", "manual",
-		"old_ip", info.IP,
-		"new_ip", next.IP,
-		"duration_ms", time.Since(start).Milliseconds(),
-		"verified", false,
-	)
 }

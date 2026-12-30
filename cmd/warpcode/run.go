@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
 	"github.com/subarash-ii/warpcode/internal/config"
 	"github.com/subarash-ii/warpcode/internal/logging"
+	"github.com/subarash-ii/warpcode/internal/opencode"
 	"github.com/subarash-ii/warpcode/internal/proxy"
+	"github.com/subarash-ii/warpcode/internal/quota"
+	"github.com/subarash-ii/warpcode/internal/rotator"
 	"github.com/subarash-ii/warpcode/internal/warp"
 )
 
@@ -98,6 +102,39 @@ func runDaemonWithSignals(ctx context.Context, cfg *config.Config, proxyOpts pro
 		}
 	}()
 
+	ctrl, err := rotator.New(rotator.Options{
+		Manager:      manager,
+		MinInterval:  cfg.Rotator.MinInterval,
+		MaxPerHour:   cfg.Rotator.MaxPerHour,
+		Backoff:      cfg.Rotator.Backoff,
+		VerifyEgress: cfg.Warp.VerifyEgress,
+		VerifyURL:    cfg.Warp.VerifyURL,
+		Logger:       logger,
+	})
+	if err != nil {
+		return fmt.Errorf("create rotator: %w", err)
+	}
+
+	watcher, err := newOpenCodeWatcher(cfg, logger)
+	if err != nil {
+		return fmt.Errorf("create watcher: %w", err)
+	}
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	quotaSignals, err := watcher.Watch(watchCtx)
+	if err != nil {
+		cancelWatch()
+		return fmt.Errorf("start watcher: %w", err)
+	}
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		runQuotaSignalLoop(watchCtx, quotaSignals, ctrl, logger)
+	}()
+	defer func() {
+		cancelWatch()
+		<-watcherDone
+	}()
+
 	proxyOpts.DialContext = manager.DialContext
 	srv := proxy.New(cfg.Proxy, proxyOpts)
 	ln, err := srv.Listen()
@@ -120,7 +157,7 @@ func runDaemonWithSignals(ctx context.Context, cfg *config.Config, proxyOpts pro
 	hopDone := make(chan struct{})
 	go func() {
 		defer close(hopDone)
-		runHopSignalLoop(hopCtx, signals, manager, logger)
+		runHopSignalLoop(hopCtx, signals, ctrl, manager, logger)
 	}()
 	defer func() {
 		cancelHop()
@@ -133,4 +170,49 @@ func runDaemonWithSignals(ctx context.Context, cfg *config.Config, proxyOpts pro
 	}
 	logger.Info("proxy stopped")
 	return nil
+}
+
+func newOpenCodeWatcher(cfg *config.Config, logger *slog.Logger) (opencode.Watcher, error) {
+	logPath := cfg.OpenCode.LogPath
+	dbPath := cfg.OpenCode.DBPath
+	if logPath == "" || dbPath == "" {
+		candidates := opencodeCandidateDirs()
+		if logPath == "" {
+			logPath = findOpenCodeFile(candidates, filepath.Join("log", "opencode.log"))
+		}
+		if dbPath == "" {
+			dbPath = findOpenCodeFile(candidates, "opencode.db")
+		}
+	}
+	return opencode.NewWatcher(opencode.WatcherOptions{
+		Log: opencode.LogWatcherOptions{
+			Path:        logPath,
+			Patterns:    cfg.OpenCode.LogPatterns,
+			DedupWindow: cfg.Watcher.DedupWindow,
+			Logger:      logger,
+		},
+		DB: opencode.DBWatcherOptions{
+			Path:         dbPath,
+			PollInterval: cfg.OpenCode.DBPollInterval,
+			DedupWindow:  cfg.Watcher.DedupWindow,
+			Logger:       logger,
+		},
+		Logger: logger,
+	})
+}
+
+func runQuotaSignalLoop(ctx context.Context, signals <-chan quota.Signal, controller rotator.Controller, logger *slog.Logger) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case sig, ok := <-signals:
+			if !ok {
+				return
+			}
+			if _, err := controller.Trigger(ctx, sig.Reason); err != nil && ctx.Err() == nil {
+				logger.Debug("quota-triggered rotation did not complete", "reason", sig.Reason, "err", err)
+			}
+		}
+	}
 }

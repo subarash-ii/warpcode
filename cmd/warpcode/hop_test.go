@@ -19,11 +19,23 @@ import (
 
 	"github.com/subarash-ii/warpcode/internal/config"
 	"github.com/subarash-ii/warpcode/internal/proxy"
+	"github.com/subarash-ii/warpcode/internal/rotator"
 	"github.com/subarash-ii/warpcode/internal/warp"
 )
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func newTestController(t *testing.T, manager warp.Manager) rotator.Controller {
+	t.Helper()
+	ctrl, err := rotator.New(rotator.Options{
+		Manager:    manager,
+		MaxPerHour: 10,
+		Backoff:    []time.Duration{time.Millisecond},
+	})
+	require.NoError(t, err)
+	return ctrl
 }
 
 func TestHandleHopDrainsCurrentTunnel(t *testing.T) {
@@ -34,7 +46,7 @@ func TestHandleHopDrainsCurrentTunnel(t *testing.T) {
 		return nil
 	}
 
-	handleHop(context.Background(), fake, discardLogger())
+	handleHop(context.Background(), newTestController(t, fake), fake, discardLogger())
 
 	require.Equal(t, []string{"raw#0"}, fake.drained())
 }
@@ -42,7 +54,7 @@ func TestHandleHopDrainsCurrentTunnel(t *testing.T) {
 func TestHandleHopWithoutActiveTunnelSkipsDrain(t *testing.T) {
 	fake := newFakeWarpManager()
 
-	handleHop(context.Background(), fake, discardLogger())
+	handleHop(context.Background(), newTestController(t, fake), fake, discardLogger())
 
 	require.Empty(t, fake.drained())
 }
@@ -56,7 +68,7 @@ func TestRunHopSignalLoopDrainsOnSignalAndStopsOnCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runHopSignalLoop(ctx, signals, fake, discardLogger())
+		runHopSignalLoop(ctx, signals, newTestController(t, fake), fake, discardLogger())
 	}()
 
 	signals <- os.Interrupt
@@ -137,9 +149,14 @@ func TestRootRegistersHopCommand(t *testing.T) {
 func TestRunDaemonDrainsOnHopSignalAndCleansPIDFile(t *testing.T) {
 	dir := setRuntimeDir(t)
 	addr := freeAddr(t)
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+
 	cfg := config.Defaults()
 	cfg.Proxy.ListenAddr = addr
 	cfg.Proxy.DrainTimeout = 2 * time.Second
+	cfg.Warp.VerifyEgress = false
+	cfg.OpenCode.LogPath = logPath
 
 	fake := newFakeWarpManager()
 	fake.setCurrent(warp.TunnelInfo{ID: "raw#0", IP: "1.2.3.4", Healthy: true})

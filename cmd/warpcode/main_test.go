@@ -78,7 +78,9 @@ func TestRunRejectsNonLoopbackListenAddr(t *testing.T) {
 func TestRunStartsProxyAndStopsOnContextCancel(t *testing.T) {
 	setRuntimeDir(t)
 	addr := freeAddr(t)
-	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\n")
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\n[opencode]\nlog_path = \""+filepath.ToSlash(logPath)+"\"\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -119,9 +121,13 @@ func TestRunDaemonReturnsListenError(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = occupied.Close() })
 
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+
 	cfg := config.Defaults()
 	cfg.Proxy.ListenAddr = occupied.Addr().String()
 	cfg.Proxy.DrainTimeout = time.Second
+	cfg.OpenCode.LogPath = logPath
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	err = runDaemon(context.Background(), &cfg, proxy.Options{}, logger, func(*config.Config) (tunnelManager, error) {
