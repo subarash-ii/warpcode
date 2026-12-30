@@ -438,6 +438,7 @@ Look for `log/opencode.log` and `opencode.db` within each candidate.
 |`github.com/nxadm/tail`|≥1.4|Log tailing (currently v1.4.11)|
 |`modernc.org/sqlite`|≥1.29|Pure-Go SQLite (no cgo; currently v1.64.0)|
 |`github.com/BurntSushi/toml`|≥1.3|Config|
+|`github.com/Microsoft/go-winio`|≥0.6|Windows named-pipe control transport (`\\.\pipe\warpcode`); no Unix build impact|
 |`github.com/stretchr/testify`|≥1.9|Tests (dev only)|
 
 ## 12. Non-Functional Requirements

@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/BurntSushi/toml v1.6.0
+	github.com/Microsoft/go-winio v0.6.4
 	github.com/mzzsfy/warp-pool v0.1.0
 	github.com/nxadm/tail v1.4.11
 	github.com/spf13/cobra v1.10.2

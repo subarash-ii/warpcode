@@ -6,10 +6,12 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/spf13/cobra"
 
 	"github.com/subarash-ii/warpcode/internal/config"
+	"github.com/subarash-ii/warpcode/internal/control"
 	"github.com/subarash-ii/warpcode/internal/logging"
 	"github.com/subarash-ii/warpcode/internal/opencode"
 	"github.com/subarash-ii/warpcode/internal/proxy"
@@ -125,15 +127,46 @@ func runDaemonWithSignals(ctx context.Context, cfg *config.Config, proxyOpts pro
 		cancelWatch()
 		return fmt.Errorf("start watcher: %w", err)
 	}
+	var watcherHealthy atomic.Bool
+	watcherHealthy.Store(true)
 	watcherDone := make(chan struct{})
 	go func() {
 		defer close(watcherDone)
+		defer watcherHealthy.Store(false)
 		runQuotaSignalLoop(watchCtx, quotaSignals, ctrl, logger)
 	}()
 	defer func() {
 		cancelWatch()
 		<-watcherDone
 	}()
+
+	controlSrv, err := control.New(control.Options{
+		SocketPath:     control.ResolveSocketPath(cfg.Control.SocketPath),
+		Controller:     ctrl,
+		Manager:        manager,
+		WatcherHealthy: watcherHealthy.Load,
+		MinInterval:    cfg.Rotator.MinInterval,
+		Logger:         logger,
+	})
+	if err != nil {
+		return fmt.Errorf("create control server: %w", err)
+	}
+	controlLn, err := controlSrv.Listen()
+	if err != nil {
+		return fmt.Errorf("listen control socket %s: %w", controlSrv.SocketPath(), err)
+	}
+	controlCtx, cancelControl := context.WithCancel(ctx)
+	controlDone := make(chan error, 1)
+	go func() {
+		controlDone <- controlSrv.Serve(controlCtx, controlLn)
+	}()
+	defer func() {
+		cancelControl()
+		if err := <-controlDone; err != nil {
+			logger.Warn("control server stopped with error", "err", err)
+		}
+	}()
+	logger.Info("control listening", "path", controlSrv.SocketPath())
 
 	proxyOpts.DialContext = manager.DialContext
 	srv := proxy.New(cfg.Proxy, proxyOpts)

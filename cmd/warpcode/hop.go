@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/subarash-ii/warpcode/internal/config"
+	"github.com/subarash-ii/warpcode/internal/control"
 	"github.com/subarash-ii/warpcode/internal/quota"
 	"github.com/subarash-ii/warpcode/internal/rotator"
 	"github.com/subarash-ii/warpcode/internal/warp"
@@ -20,34 +24,60 @@ import (
 
 const pidFileName = "warpcode.pid"
 
-type hopDispatcher func(pid int) error
-
 type hopSignalSource func() (<-chan os.Signal, func())
 
-// newHopCmd builds the signal-based hop command used before the control
-// socket exists.
-func newHopCmd(dispatch hopDispatcher) *cobra.Command {
-	if dispatch == nil {
-		dispatch = sendHopSignal
-	}
+type hopOptions struct {
+	configPath string
+}
+
+// newHopCmd builds the hop command, which asks the running daemon to perform
+// a manual rotation over the control socket.
+func newHopCmd() *cobra.Command {
+	opts := &hopOptions{}
 	cmd := &cobra.Command{
 		Use:   "hop",
 		Short: "Trigger a tunnel rotation in the running daemon",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pidPath := pidFilePath()
-			pid, err := readPIDFile(pidPath)
-			if err != nil {
-				return err
-			}
-			if err := dispatch(pid); err != nil {
-				return fmt.Errorf("hop: signal pid %d: %w", pid, err)
-			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "rotation requested (pid %d)\n", pid)
-			return err
+			return runHop(cmd.Context(), cmd.OutOrStdout(), opts.configPath)
 		},
 	}
+	cmd.Flags().StringVar(&opts.configPath, "config", "", "path to the TOML config file")
 	return cmd
+}
+
+func runHop(ctx context.Context, out io.Writer, configPath string) error {
+	cfg, err := config.Load(config.Flags{ConfigPath: configPath})
+	if err != nil {
+		return err
+	}
+	client := control.NewClient(control.ResolveSocketPath(cfg.Control.SocketPath))
+	resp, err := client.Hop(ctx)
+	if err != nil {
+		return mapControlError("hop", err)
+	}
+	if resp.Result == nil {
+		_, err = fmt.Fprintln(out, "rotation complete")
+		return err
+	}
+	_, err = fmt.Fprintf(out, "rotation complete: old_ip=%s new_ip=%s verified=%t duration=%s\n",
+		resp.Result.OldIP,
+		resp.Result.NewIP,
+		resp.Result.Verified,
+		time.Duration(resp.Result.DurationMS)*time.Millisecond,
+	)
+	return err
+}
+
+func mapControlError(action string, err error) error {
+	if errors.Is(err, control.ErrNotRunning) {
+		return &exitError{code: 2, err: fmt.Errorf("%s: %w", action, err)}
+	}
+	var rateErr *control.RateLimitError
+	if errors.As(err, &rateErr) {
+		return &exitError{code: 3, err: fmt.Errorf("%s: %w", action, err)}
+	}
+	return fmt.Errorf("%s: %w", action, err)
 }
 
 func pidFilePath() string {
@@ -80,21 +110,6 @@ func writePIDFile(path string) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
-}
-
-func readPIDFile(path string) (int, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, fmt.Errorf("warpcode daemon is not running (pid file %s not found)", path)
-		}
-		return 0, fmt.Errorf("read pid file %s: %w", path, err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 {
-		return 0, fmt.Errorf("invalid pid file %s", path)
-	}
-	return pid, nil
 }
 
 func removePIDFile(path string) {

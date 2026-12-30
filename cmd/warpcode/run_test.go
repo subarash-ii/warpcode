@@ -21,7 +21,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/subarash-ii/warpcode/internal/config"
+	"github.com/subarash-ii/warpcode/internal/control"
 	"github.com/subarash-ii/warpcode/internal/proxy"
+	"github.com/subarash-ii/warpcode/internal/rotator"
 	"github.com/subarash-ii/warpcode/internal/warp"
 )
 
@@ -139,7 +141,8 @@ func TestRunCommandRoutesProxyThroughManagerAndClosesIt(t *testing.T) {
 	addr := freeAddr(t)
 	logPath := filepath.Join(t.TempDir(), "opencode.log")
 	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
-	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\ndrain_timeout = \"2s\"\n[opencode]\nlog_path = \""+filepath.ToSlash(logPath)+"\"\n")
+	dbPath := filepath.Join(t.TempDir(), "missing.db")
+	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\ndrain_timeout = \"2s\"\n[opencode]\nlog_path = \""+filepath.ToSlash(logPath)+"\"\ndb_path = \""+filepath.ToSlash(dbPath)+"\"\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -222,6 +225,7 @@ func TestRunDaemonClosesManagerOnListenError(t *testing.T) {
 	cfg.Proxy.ListenAddr = occupied.Addr().String()
 	cfg.Proxy.DrainTimeout = time.Second
 	cfg.OpenCode.LogPath = logPath
+	cfg.OpenCode.DBPath = filepath.Join(t.TempDir(), "missing.db")
 
 	fake := newFakeWarpManager()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -269,10 +273,15 @@ func TestWatcherSignalTriggersVerifiedRotationAndManualHopRetries(t *testing.T) 
 	cfg.Rotator.MaxPerHour = 10
 	cfg.Rotator.Backoff = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
 	cfg.OpenCode.LogPath = logPath
-	cfg.OpenCode.DBPath = ""
+	cfg.OpenCode.DBPath = filepath.Join(t.TempDir(), "missing.db")
 
 	var logs lockedBuffer
 	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Log(logs.String())
+		}
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -348,6 +357,86 @@ func TestRunDaemonFailsWhenWatcherHasNoUsableSource(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "watcher")
 	require.Equal(t, 1, fake.closed())
+}
+
+func TestRunDaemonServesControlStatusAndHop(t *testing.T) {
+	setRuntimeDir(t)
+	addr := freeAddr(t)
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+	socketPath := testControlSocketPath(t)
+
+	cfg := config.Defaults()
+	cfg.Proxy.ListenAddr = addr
+	cfg.Proxy.DrainTimeout = 2 * time.Second
+	cfg.Warp.VerifyEgress = false
+	cfg.OpenCode.LogPath = logPath
+	cfg.Control.SocketPath = socketPath
+	cfg.Rotator.MinInterval = 0
+
+	fake := newFakeWarpManager()
+	fake.setCurrent(warp.TunnelInfo{ID: "raw#0", IP: "203.0.113.10", Healthy: true})
+	fake.drainFn = func(_ context.Context, _ string) error {
+		fake.setCurrent(warp.TunnelInfo{ID: "raw#1", IP: "203.0.113.20", Healthy: true})
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	signals := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- runDaemonWithSignals(ctx, &cfg, proxy.Options{}, discardLogger(), func(*config.Config) (tunnelManager, error) {
+			return fake, nil
+		}, func() (<-chan os.Signal, func()) {
+			return signals, func() {}
+		})
+	}()
+
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, 5*time.Second, 20*time.Millisecond, "proxy did not start listening")
+
+	client := control.NewClient(socketPath)
+	var status control.Status
+	require.Eventually(t, func() bool {
+		var err error
+		status, err = client.Status(context.Background())
+		return err == nil
+	}, 3*time.Second, 20*time.Millisecond, "control server did not start")
+	require.Equal(t, "raw#0", status.TunnelID)
+	require.Equal(t, "203.0.113.10", status.IP)
+	require.True(t, status.WatcherHealthy)
+	require.Equal(t, uint64(0), status.RotationsTotal)
+	require.Equal(t, rotator.StateIdle, status.State)
+
+	resp, err := client.Hop(context.Background())
+	require.NoError(t, err)
+	require.True(t, resp.OK)
+	require.True(t, resp.Result.Verified)
+	require.Equal(t, "raw#0", resp.Result.OldTunnelID)
+	require.Equal(t, "raw#1", resp.Result.NewTunnelID)
+
+	status, err = client.Status(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), status.RotationsTotal)
+	require.Equal(t, rotator.StateActive, status.State)
+	require.Equal(t, "raw#1", status.TunnelID)
+
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runDaemon did not stop after context cancellation")
+	}
+
+	_, err = client.Status(context.Background())
+	require.ErrorIs(t, err, control.ErrNotRunning)
 }
 
 func TestNewWarpManagerRejectsUnsupportedImpl(t *testing.T) {

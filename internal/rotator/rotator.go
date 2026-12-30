@@ -363,3 +363,47 @@ func (r *Rotator) completeRotation(reason quota.Reason, result Result) Result {
 func (r *Rotator) logRefused(cause string) {
 	r.logger.Warn("rotation refused", "event", "rotation_refused", "cause", cause)
 }
+
+// RetryAfter reports how long a caller should wait before retrying a Trigger
+// that failed with ErrRateLimited or ErrHourlyCap. It returns zero for other
+// errors or when no wait is required. It is used by the control server to
+// populate the Retry-After header.
+func (r *Rotator) RetryAfter(err error) time.Duration {
+	switch {
+	case errors.Is(err, ErrRateLimited):
+		r.sem <- struct{}{}
+		defer func() { <-r.sem }()
+		if r.minInterval <= 0 || r.lastRotation.IsZero() {
+			return 0
+		}
+		remaining := r.minInterval - r.now().Sub(r.lastRotation)
+		if remaining < 0 {
+			return 0
+		}
+		return remaining
+	case errors.Is(err, ErrHourlyCap):
+		r.sem <- struct{}{}
+		defer func() { <-r.sem }()
+		now := r.now()
+		cutoff := now.Add(-time.Hour)
+		var oldest time.Time
+		for _, at := range r.rotations {
+			if at.Before(cutoff) {
+				continue
+			}
+			if oldest.IsZero() || at.Before(oldest) {
+				oldest = at
+			}
+		}
+		if oldest.IsZero() {
+			return 0
+		}
+		remaining := oldest.Add(time.Hour).Sub(now)
+		if remaining < 0 {
+			return 0
+		}
+		return remaining
+	default:
+		return 0
+	}
+}

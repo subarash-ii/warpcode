@@ -21,7 +21,7 @@ func main() {
 	root := newRootCmd(version)
 	if err := root.ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "warpcode:", err)
-		os.Exit(1)
+		os.Exit(exitCode(err))
 	}
 }
 
@@ -37,7 +37,8 @@ func newRootCmdWithManager(ver string, newManager managerFactory) *cobra.Command
 		SilenceErrors: true,
 	}
 	root.AddCommand(newRunCmd(newManager))
-	root.AddCommand(newHopCmd(sendHopSignal))
+	root.AddCommand(newHopCmd())
+	root.AddCommand(newStatusCmd())
 	root.AddCommand(newDoctorCmd())
 	root.AddCommand(&cobra.Command{
 		Use:   "version",

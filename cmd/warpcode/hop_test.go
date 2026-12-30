@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -18,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/subarash-ii/warpcode/internal/config"
+	"github.com/subarash-ii/warpcode/internal/control"
 	"github.com/subarash-ii/warpcode/internal/proxy"
 	"github.com/subarash-ii/warpcode/internal/rotator"
 	"github.com/subarash-ii/warpcode/internal/warp"
@@ -85,58 +88,144 @@ func TestRunHopSignalLoopDrainsOnSignalAndStopsOnCancel(t *testing.T) {
 	}
 }
 
-func TestHopCommandSendsSignalToPID(t *testing.T) {
-	dir := setRuntimeDir(t)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "warpcode.pid"), []byte("4321\n"), 0o600))
-
-	var gotPID int
-	cmd := newHopCmd(func(pid int) error {
-		gotPID = pid
-		return nil
-	})
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{})
-
-	require.NoError(t, cmd.Execute())
-	require.Equal(t, 4321, gotPID)
-	require.Contains(t, out.String(), "4321")
-}
-
-func TestHopCommandMissingPIDFileFails(t *testing.T) {
+func startControlTestDaemon(t *testing.T, minInterval time.Duration, maxPerHour int) (*config.Config, string, *fakeWarpManager, func()) {
+	t.Helper()
 	setRuntimeDir(t)
+	addr := freeAddr(t)
+	logPath := filepath.Join(t.TempDir(), "opencode.log")
+	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+	dbPath := filepath.Join(t.TempDir(), "missing.db")
+	socketPath := testControlSocketPath(t)
 
-	called := false
-	cmd := newHopCmd(func(int) error {
-		called = true
+	cfgPath := writeConfig(t, fmt.Sprintf(
+		"[proxy]\nlisten_addr = %q\ndrain_timeout = \"2s\"\n[opencode]\nlog_path = %q\ndb_path = %q\n[control]\nsocket_path = %q\n[warp]\nverify_egress = false\n[rotator]\nmin_interval = %q\nmax_per_hour = %d\n",
+		addr, filepath.ToSlash(logPath), filepath.ToSlash(dbPath), socketPath, minInterval.String(), maxPerHour,
+	))
+	cfg, err := config.Load(config.Flags{ConfigPath: cfgPath})
+	require.NoError(t, err)
+
+	fake := newFakeWarpManager()
+	fake.setCurrent(warp.TunnelInfo{ID: "raw#0", IP: "203.0.113.10", Healthy: true})
+	var drains atomic.Int32
+	fake.drainFn = func(_ context.Context, _ string) error {
+		n := drains.Add(1)
+		fake.setCurrent(warp.TunnelInfo{
+			ID:      fmt.Sprintf("raw#%d", n),
+			IP:      fmt.Sprintf("203.0.113.%d", 10+n),
+			Healthy: true,
+		})
 		return nil
-	})
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{})
+	}
 
-	err := cmd.Execute()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "not running")
-	require.False(t, called)
+	signals := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runDaemonWithSignals(ctx, cfg, proxy.Options{}, discardLogger(), func(*config.Config) (tunnelManager, error) {
+			return fake, nil
+		}, func() (<-chan os.Signal, func()) {
+			return signals, func() {}
+		})
+	}()
+
+	client := control.NewClient(socketPath)
+	require.Eventually(t, func() bool {
+		_, err := client.Status(context.Background())
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond, "daemon control socket did not start")
+
+	stop := func() {
+		cancel()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("daemon did not stop after context cancellation")
+		}
+	}
+	return cfg, cfgPath, fake, stop
 }
 
-func TestHopCommandReportsSignalError(t *testing.T) {
-	dir := setRuntimeDir(t)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "warpcode.pid"), []byte("99\n"), 0o600))
+func runCLI(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	root := newRootCmd("test")
+	var out bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs(args)
+	err := root.ExecuteContext(context.Background())
+	return out.String(), err
+}
 
-	signalErr := errors.New("signal denied")
-	cmd := newHopCmd(func(int) error {
-		return signalErr
-	})
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{})
+func TestHopAndStatusOverControlSocketRespectCooldownAndDaemonState(t *testing.T) {
+	_, cfgPath, fake, stop := startControlTestDaemon(t, 10*time.Minute, 6)
 
-	err := cmd.Execute()
-	require.ErrorIs(t, err, signalErr)
-	require.Contains(t, err.Error(), "99")
+	out, err := runCLI(t, "status", "--config", cfgPath)
+	require.NoError(t, err)
+	var status control.Status
+	require.NoError(t, json.Unmarshal([]byte(out), &status), "status output should be JSON: %s", out)
+	require.Equal(t, "raw#0", status.TunnelID)
+	require.Equal(t, "203.0.113.10", status.IP)
+	require.Equal(t, uint64(0), status.RotationsTotal)
+	require.Equal(t, rotator.StateIdle, status.State)
+	require.True(t, status.WatcherHealthy)
+
+	out, err = runCLI(t, "hop", "--config", cfgPath)
+	require.NoError(t, err)
+	require.Contains(t, out, "203.0.113.10")
+	require.Contains(t, out, "203.0.113.11")
+	require.Contains(t, out, "verified=true")
+	require.Len(t, fake.drained(), 1)
+
+	out, err = runCLI(t, "status", "--config", cfgPath)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &status))
+	require.Equal(t, "raw#1", status.TunnelID)
+	require.Equal(t, "203.0.113.11", status.IP)
+	require.Equal(t, uint64(1), status.RotationsTotal)
+	require.Equal(t, rotator.StateActive, status.State)
+
+	_, err = runCLI(t, "hop", "--config", cfgPath)
+	require.Error(t, err)
+	require.Equal(t, 3, exitCode(err))
+	require.Contains(t, err.Error(), "cooldown")
+	require.Contains(t, err.Error(), "retry after")
+	require.Len(t, fake.drained(), 1, "cooldown must prevent a second drain")
+
+	stop()
+
+	_, err = runCLI(t, "hop", "--config", cfgPath)
+	require.Error(t, err)
+	require.Equal(t, 2, exitCode(err))
+	require.Contains(t, err.Error(), "not running")
+
+	_, err = runCLI(t, "status", "--config", cfgPath)
+	require.Error(t, err)
+	require.Equal(t, 2, exitCode(err))
+	require.Contains(t, err.Error(), "not running")
+}
+
+func TestHopHourlyCapExitsThreeAndPrintsReset(t *testing.T) {
+	_, cfgPath, fake, stop := startControlTestDaemon(t, 0, 1)
+	defer stop()
+
+	_, err := runCLI(t, "hop", "--config", cfgPath)
+	require.NoError(t, err)
+	require.Len(t, fake.drained(), 1)
+
+	_, err = runCLI(t, "hop", "--config", cfgPath)
+	require.Error(t, err)
+	require.Equal(t, 3, exitCode(err))
+	require.Contains(t, err.Error(), "hourly cap")
+	require.Contains(t, err.Error(), "retry after")
+	require.Len(t, fake.drained(), 1, "hourly cap must prevent a second drain")
+}
+
+func TestExitCodeMapping(t *testing.T) {
+	require.Equal(t, 0, exitCode(nil))
+	require.Equal(t, 1, exitCode(errors.New("plain")))
+	require.Equal(t, 2, exitCode(&exitError{code: 2, err: errors.New("not running")}))
+	require.Equal(t, 3, exitCode(fmt.Errorf("wrapped: %w", &exitError{code: 3, err: errors.New("limited")})))
 }
 
 func TestRootRegistersHopCommand(t *testing.T) {
@@ -157,6 +246,7 @@ func TestRunDaemonDrainsOnHopSignalAndCleansPIDFile(t *testing.T) {
 	cfg.Proxy.DrainTimeout = 2 * time.Second
 	cfg.Warp.VerifyEgress = false
 	cfg.OpenCode.LogPath = logPath
+	cfg.OpenCode.DBPath = filepath.Join(t.TempDir(), "missing.db")
 
 	fake := newFakeWarpManager()
 	fake.setCurrent(warp.TunnelInfo{ID: "raw#0", IP: "1.2.3.4", Healthy: true})

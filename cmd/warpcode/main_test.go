@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +41,19 @@ func setRuntimeDir(t *testing.T) string {
 	dir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", dir)
 	return dir
+}
+
+var controlSocketSeq atomic.Uint64
+
+func testControlSocketPath(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`\\.\pipe\warpcode-test-%d-%d`, os.Getpid(), controlSocketSeq.Add(1))
+	}
+	dir, err := os.MkdirTemp("", "wc")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "c.sock")
 }
 
 func TestVersionCommand(t *testing.T) {
@@ -80,7 +96,8 @@ func TestRunStartsProxyAndStopsOnContextCancel(t *testing.T) {
 	addr := freeAddr(t)
 	logPath := filepath.Join(t.TempDir(), "opencode.log")
 	require.NoError(t, os.WriteFile(logPath, nil, 0o600))
-	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\n[opencode]\nlog_path = \""+filepath.ToSlash(logPath)+"\"\n")
+	dbPath := filepath.Join(t.TempDir(), "missing.db")
+	cfgPath := writeConfig(t, "[proxy]\nlisten_addr = \""+addr+"\"\n[opencode]\nlog_path = \""+filepath.ToSlash(logPath)+"\"\ndb_path = \""+filepath.ToSlash(dbPath)+"\"\n")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -128,6 +145,7 @@ func TestRunDaemonReturnsListenError(t *testing.T) {
 	cfg.Proxy.ListenAddr = occupied.Addr().String()
 	cfg.Proxy.DrainTimeout = time.Second
 	cfg.OpenCode.LogPath = logPath
+	cfg.OpenCode.DBPath = filepath.Join(t.TempDir(), "missing.db")
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	err = runDaemon(context.Background(), &cfg, proxy.Options{}, logger, func(*config.Config) (tunnelManager, error) {

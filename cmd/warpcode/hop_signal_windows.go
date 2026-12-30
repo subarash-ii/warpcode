@@ -2,17 +2,8 @@
 
 package main
 
-import (
-	"errors"
-	"os"
-)
-
-var errHopUnsupported = errors.New("hop via SIGHUP is not supported on Windows")
+import "os"
 
 func hopSignalList() []os.Signal {
 	return nil
-}
-
-func sendHopSignal(int) error {
-	return errHopUnsupported
 }
